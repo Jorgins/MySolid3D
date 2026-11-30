@@ -45,8 +45,12 @@ pub fn start(port: u16, ctx: eframe::egui::Context) -> Result<(ApiServer, mpsc::
         while !flag.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    // Ошибка одного соединения не должна останавливать сервер.
-                    let _ = handle(stream, port, &tx, &ctx);
+                    let tx = tx.clone();
+                    let ctx = ctx.clone();
+                    // Обрабатываем соединение в отдельном потоке, чтобы медленный клиент не блокировал остальные запросы.
+                    std::thread::spawn(move || {
+                        let _ = handle(stream, port, &tx, &ctx);
+                    });
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(30)),
             }
@@ -125,7 +129,9 @@ fn handle(
             if !header("content-type").is_some_and(|t| t.to_ascii_lowercase().contains("application/json")) {
                 return json_error(&mut stream, "415 Unsupported Media Type", "нужен заголовок Content-Type: application/json");
             }
-            let length: usize = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let Some(length) = header("content-length").and_then(|v| v.parse::<usize>().ok()) else {
+                return json_error(&mut stream, "411 Length Required", "нужен заголовок Content-Length");
+            };
             if length > MAX_BODY {
                 return json_error(&mut stream, "413 Payload Too Large", "слишком большой запрос (максимум 16 МБ)");
             }

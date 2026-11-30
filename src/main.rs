@@ -2,10 +2,14 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod cad_worker;
 mod camera;
+mod commands;
+mod mesh;
 mod model;
 mod render;
 mod server;
+mod sketch;
 mod svg;
 
 use eframe::egui;

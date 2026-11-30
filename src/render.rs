@@ -1,7 +1,9 @@
-//! Отрисовка тела через OpenGL: мягкий студийный свет + рёбра. Рисуется только по запросу egui.
+//! Отрисовка тела через OpenGL: мягкий студийный свет + рёбра + GPU-подсветка граней и рёбер.
+//! Рисуется только по запросу egui.
 
-use crate::model::RenderMesh;
+use crate::mesh::RenderMesh;
 use eframe::glow::{self, HasContext as _};
+use glam::DVec3;
 
 const MESH_VS: &str = r#"#version 330 core
 layout(location = 0) in vec3 a_pos;
@@ -28,8 +30,7 @@ in vec3 v_normal;
 flat in float v_face;
 flat in vec4 v_color;
 in vec3 v_pos;
-uniform float u_hover;
-uniform float u_selected;
+uniform sampler2D u_face_flags;
 uniform float u_alpha;
 // -1 — прозрачное тело (всё с u_alpha); 0 — непрозрачные материалы; 1 — стекло.
 uniform float u_pass;
@@ -79,9 +80,11 @@ void main() {
         float grain = 0.76 + 0.26 * hash3(floor(v_pos * 1.6)) + 0.22 * hash3(floor(v_pos * 7.0));
         c = base * grain * (ambient + key * 0.45 + fill * 0.2);
     }
-    if (abs(v_face - u_selected) < 0.5) {
+    int fid = int(v_face + 0.5);
+    float flag = texelFetch(u_face_flags, ivec2(fid & 255, fid >> 8), 0).r;
+    if (flag > 0.75) {
         c = mix(c, vec3(0.20, 0.62, 1.0), 0.50);
-    } else if (abs(v_face - u_hover) < 0.5) {
+    } else if (flag > 0.25) {
         c = mix(c, vec3(1.0, 0.72, 0.25), 0.35);
     }
     o_color = vec4(c, u_pass < -0.5 ? u_alpha : alpha);
@@ -97,9 +100,35 @@ void main() {
 "#;
 
 const EDGE_FS: &str = r#"#version 330 core
+uniform vec4 u_color;
 out vec4 o_color;
 void main() {
-    o_color = vec4(0.07, 0.08, 0.10, 1.0);
+    o_color = u_color;
+}
+"#;
+
+// Расширение отрезка ребра в экранный прямоугольник нужной толщины с учётом глубины.
+const HL_EDGE_VS: &str = r#"#version 330 core
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec3 a_other;
+layout(location = 2) in float a_side;
+uniform mat4 u_view_proj;
+uniform vec2 u_viewport;
+uniform float u_half_width;
+void main() {
+    vec4 ca = u_view_proj * vec4(a_pos, 1.0);
+    vec4 cb = u_view_proj * vec4(a_other, 1.0);
+    float wa = abs(ca.w) > 1e-5 ? ca.w : 1e-5;
+    float wb = abs(cb.w) > 1e-5 ? cb.w : 1e-5;
+    vec2 sa = (ca.xy / wa) * u_viewport * 0.5;
+    vec2 sb = (cb.xy / wb) * u_viewport * 0.5;
+    vec2 dir = sb - sa;
+    float len = length(dir);
+    vec2 perp = len > 1e-4 ? vec2(-dir.y, dir.x) / len : vec2(0.0, 1.0);
+    vec2 offset = perp * (a_side * u_half_width) / (u_viewport * 0.5);
+    ca.xy += offset * wa;
+    ca.z -= 0.0006 * abs(wa);
+    gl_Position = ca;
 }
 "#;
 
@@ -144,8 +173,7 @@ struct GlImage {
 pub struct DrawParams {
     pub view_proj: [f32; 16],
     pub normal_mat: [f32; 9],
-    pub hover: Option<usize>,
-    pub selected: Option<usize>,
+    pub viewport: [f32; 2],
     pub mode: RenderMode,
 }
 
@@ -180,27 +208,75 @@ impl RenderMode {
     }
 }
 
+struct MeshUniforms {
+    view_proj: Option<glow::UniformLocation>,
+    normal_mat: Option<glow::UniformLocation>,
+    face_flags: Option<glow::UniformLocation>,
+    alpha: Option<glow::UniformLocation>,
+    pass: Option<glow::UniformLocation>,
+}
+
+struct EdgeUniforms {
+    view_proj: Option<glow::UniformLocation>,
+    color: Option<glow::UniformLocation>,
+}
+
+struct HlEdgeUniforms {
+    view_proj: Option<glow::UniformLocation>,
+    viewport: Option<glow::UniformLocation>,
+    half_width: Option<glow::UniformLocation>,
+    color: Option<glow::UniformLocation>,
+}
+
+struct ImageUniforms {
+    view_proj: Option<glow::UniformLocation>,
+    tex: Option<glow::UniformLocation>,
+    alpha: Option<glow::UniformLocation>,
+}
+
 pub struct Renderer {
     mesh_program: glow::Program,
+    mesh_u: MeshUniforms,
     edge_program: glow::Program,
+    edge_u: EdgeUniforms,
+    hl_edge_program: glow::Program,
+    hl_edge_u: HlEdgeUniforms,
+    image_program: glow::Program,
+    image_u: ImageUniforms,
+
     mesh_vao: glow::VertexArray,
     mesh_vbo: glow::Buffer,
     mesh_ibo: glow::Buffer,
-    /// Цвет каждой вершины (r, g, b) — отдельным буфером, чтобы перекрашивать без пересборки сетки.
+    /// Цвет и материал каждой вершины (r, g, b, материал) — отдельным буфером, чтобы перекрашивать без пересборки сетки.
     color_vbo: glow::Buffer,
+    /// 2D-текстура флагов граней (256 × N): 0 — обычная, 128 — наведение, 255 — выделена.
+    face_flags_tex: glow::Texture,
+    face_count: usize,
+    cached_hover_face: Option<usize>,
+    cached_selected_faces: Vec<usize>,
+
     edge_vao: glow::VertexArray,
     edge_vbo: glow::Buffer,
+
+    hl_edge_vao: glow::VertexArray,
+    hl_edge_vbo: glow::Buffer,
+    hl_selected_verts: i32,
+    hl_hover_verts: i32,
+    cached_hover_edge: Option<usize>,
+    cached_selected_edges: Vec<usize>,
+    hl_mesh_gen: u64,
+    mesh_gen: u64,
+
     index_count: i32,
     edge_vertex_count: i32,
     /// В детали есть стеклянные грани — нужен второй (прозрачный) проход.
     has_glass: bool,
     /// Картинки-подложки рисуются в сцене с проверкой глубины: деталь, которая ближе к глазу, их закрывает.
-    image_program: glow::Program,
     images: Vec<GlImage>,
 }
 
 fn as_bytes<T: Copy>(data: &[T]) -> &[u8] {
-    // SAFETY: f32/u32 — простые типы без паддинга; срез живёт столько же, сколько исходный.
+    // SAFETY: f32/u32/u8 — простые типы без выравнивающих зазоров; срез живёт столько же, сколько исходный.
     unsafe { std::slice::from_raw_parts(data.as_ptr().cast(), std::mem::size_of_val(data)) }
 }
 
@@ -228,12 +304,55 @@ unsafe fn compile(gl: &glow::Context, vs: &str, fs: &str) -> Result<glow::Progra
     Ok(program)
 }
 
+fn push_segment_quad(out: &mut Vec<f32>, a: DVec3, b: DVec3) {
+    let (ax, ay, az) = (a.x as f32, a.y as f32, a.z as f32);
+    let (bx, by, bz) = (b.x as f32, b.y as f32, b.z as f32);
+    // 6 вершин (2 треугольника) на отрезок: a_pos(3), a_other(3), a_side(1).
+    let verts = [
+        [ax, ay, az, bx, by, bz, -1.0],
+        [ax, ay, az, bx, by, bz, 1.0],
+        [bx, by, bz, ax, ay, az, -1.0],
+        [ax, ay, az, bx, by, bz, -1.0],
+        [bx, by, bz, ax, ay, az, -1.0],
+        [bx, by, bz, ax, ay, az, 1.0],
+    ];
+    for v in verts {
+        out.extend_from_slice(&v);
+    }
+}
+
 impl Renderer {
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
             let mesh_program = compile(gl, MESH_VS, MESH_FS)?;
+            let mesh_u = MeshUniforms {
+                view_proj: gl.get_uniform_location(mesh_program, "u_view_proj"),
+                normal_mat: gl.get_uniform_location(mesh_program, "u_normal_mat"),
+                face_flags: gl.get_uniform_location(mesh_program, "u_face_flags"),
+                alpha: gl.get_uniform_location(mesh_program, "u_alpha"),
+                pass: gl.get_uniform_location(mesh_program, "u_pass"),
+            };
+
             let edge_program = compile(gl, EDGE_VS, EDGE_FS)?;
+            let edge_u = EdgeUniforms {
+                view_proj: gl.get_uniform_location(edge_program, "u_view_proj"),
+                color: gl.get_uniform_location(edge_program, "u_color"),
+            };
+
+            let hl_edge_program = compile(gl, HL_EDGE_VS, EDGE_FS)?;
+            let hl_edge_u = HlEdgeUniforms {
+                view_proj: gl.get_uniform_location(hl_edge_program, "u_view_proj"),
+                viewport: gl.get_uniform_location(hl_edge_program, "u_viewport"),
+                half_width: gl.get_uniform_location(hl_edge_program, "u_half_width"),
+                color: gl.get_uniform_location(hl_edge_program, "u_color"),
+            };
+
             let image_program = compile(gl, IMG_VS, IMG_FS)?;
+            let image_u = ImageUniforms {
+                view_proj: gl.get_uniform_location(image_program, "u_view_proj"),
+                tex: gl.get_uniform_location(image_program, "u_tex"),
+                alpha: gl.get_uniform_location(image_program, "u_alpha"),
+            };
 
             let mesh_vao = gl.create_vertex_array()?;
             let mesh_vbo = gl.create_buffer()?;
@@ -253,6 +372,27 @@ impl Renderer {
             gl.enable_vertex_attrib_array(3);
             gl.vertex_attrib_pointer_f32(3, 4, glow::FLOAT, false, 16, 0);
 
+            let face_flags_tex = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(face_flags_tex));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            let zero = [0u8; 256];
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::R8 as i32,
+                256,
+                1,
+                0,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&zero)),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
             let edge_vao = gl.create_vertex_array()?;
             let edge_vbo = gl.create_buffer()?;
             gl.bind_vertex_array(Some(edge_vao));
@@ -260,22 +400,51 @@ impl Renderer {
             gl.enable_vertex_attrib_array(0);
             gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 12, 0);
 
+            let hl_edge_vao = gl.create_vertex_array()?;
+            let hl_edge_vbo = gl.create_buffer()?;
+            gl.bind_vertex_array(Some(hl_edge_vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(hl_edge_vbo));
+            let hl_stride = 7 * 4;
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, hl_stride, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 3, glow::FLOAT, false, hl_stride, 12);
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 1, glow::FLOAT, false, hl_stride, 24);
+
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
 
             Ok(Self {
                 mesh_program,
+                mesh_u,
                 edge_program,
+                edge_u,
+                hl_edge_program,
+                hl_edge_u,
+                image_program,
+                image_u,
                 mesh_vao,
                 mesh_vbo,
                 mesh_ibo,
                 color_vbo,
+                face_flags_tex,
+                face_count: 0,
+                cached_hover_face: None,
+                cached_selected_faces: Vec::new(),
                 edge_vao,
                 edge_vbo,
+                hl_edge_vao,
+                hl_edge_vbo,
+                hl_selected_verts: 0,
+                hl_hover_verts: 0,
+                cached_hover_edge: None,
+                cached_selected_edges: Vec::new(),
+                hl_mesh_gen: 0,
+                mesh_gen: 0,
                 index_count: 0,
                 edge_vertex_count: 0,
                 has_glass: false,
-                image_program,
                 images: Vec::new(),
             })
         }
@@ -299,6 +468,102 @@ impl Renderer {
         }
         self.index_count = mesh.indices.len() as i32;
         self.edge_vertex_count = (mesh.edge_lines.len() / 3) as i32;
+        self.face_count = mesh.faces.len();
+        self.mesh_gen = self.mesh_gen.wrapping_add(1);
+        self.cached_hover_face = Some(usize::MAX);
+        self.cached_selected_faces.clear();
+        self.hl_selected_verts = 0;
+        self.hl_hover_verts = 0;
+        self.cached_hover_edge = None;
+        self.cached_selected_edges.clear();
+    }
+
+    /// Обновляет на видеокарте подсветку граней (наведение и множественное выделение), только если она изменилась.
+    pub fn sync_face_highlights(&mut self, gl: &glow::Context, hover: Option<usize>, selected: &[usize]) {
+        if self.face_count == 0 {
+            return;
+        }
+        if self.cached_hover_face == hover && self.cached_selected_faces == selected {
+            return;
+        }
+        self.cached_hover_face = hover;
+        self.cached_selected_faces.clear();
+        self.cached_selected_faces.extend_from_slice(selected);
+
+        let rows = (self.face_count + 255) / 256;
+        let mut flags = vec![0u8; rows * 256];
+        if let Some(h) = hover {
+            if h < self.face_count {
+                flags[h] = 128;
+            }
+        }
+        for &s in selected {
+            if s < self.face_count {
+                flags[s] = 255;
+            }
+        }
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.face_flags_tex));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::R8 as i32,
+                256,
+                rows as i32,
+                0,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&flags)),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+    }
+
+    /// Обновляет на видеокарте геометрию подсвеченных и выбранных рёбер, только если выбор изменился.
+    pub fn sync_edge_highlights(
+        &mut self,
+        gl: &glow::Context,
+        mesh: &RenderMesh,
+        hover: Option<usize>,
+        selected: &[usize],
+    ) {
+        if self.hl_mesh_gen == self.mesh_gen
+            && self.cached_hover_edge == hover
+            && self.cached_selected_edges == selected
+        {
+            return;
+        }
+        self.hl_mesh_gen = self.mesh_gen;
+        self.cached_hover_edge = hover;
+        self.cached_selected_edges.clear();
+        self.cached_selected_edges.extend_from_slice(selected);
+
+        let mut data: Vec<f32> = Vec::new();
+        for &ei in selected {
+            if let Some(edge) = mesh.edges.get(ei) {
+                for w in edge.points.windows(2) {
+                    push_segment_quad(&mut data, w[0], w[1]);
+                }
+            }
+        }
+        let sel_verts = (data.len() / 7) as i32;
+        if let Some(ei) = hover {
+            if let Some(edge) = mesh.edges.get(ei) {
+                for w in edge.points.windows(2) {
+                    push_segment_quad(&mut data, w[0], w[1]);
+                }
+            }
+        }
+        let total_verts = (data.len() / 7) as i32;
+        self.hl_selected_verts = sel_verts;
+        self.hl_hover_verts = total_verts - sel_verts;
+
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.hl_edge_vbo));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(&data), glow::DYNAMIC_DRAW);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
     }
 
     /// Заменяет картинки-подложки сцены (старые текстуры освобождаются).
@@ -380,16 +645,14 @@ impl Renderer {
             gl.enable(glow::POLYGON_OFFSET_FILL);
             gl.polygon_offset(1.0, 1.0);
             gl.use_program(Some(self.mesh_program));
-            let loc = |name| gl.get_uniform_location(self.mesh_program, name);
-            gl.uniform_matrix_4_f32_slice(loc("u_view_proj").as_ref(), false, &p.view_proj);
-            gl.uniform_matrix_3_f32_slice(loc("u_normal_mat").as_ref(), false, &p.normal_mat);
-            let id = |v: Option<usize>| v.map_or(-10.0, |i| i as f32);
-            gl.uniform_1_f32(loc("u_hover").as_ref(), id(p.hover));
-            gl.uniform_1_f32(loc("u_selected").as_ref(), id(p.selected));
+            gl.uniform_matrix_4_f32_slice(self.mesh_u.view_proj.as_ref(), false, &p.view_proj);
+            gl.uniform_matrix_3_f32_slice(self.mesh_u.normal_mat.as_ref(), false, &p.normal_mat);
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.face_flags_tex));
+            gl.uniform_1_i32(self.mesh_u.face_flags.as_ref(), 1);
             let xray = p.mode == RenderMode::XRay;
-            gl.uniform_1_f32(loc("u_alpha").as_ref(), if xray { 0.28 } else { 1.0 });
-            let pass = loc("u_pass");
-            gl.uniform_1_f32(pass.as_ref(), if xray { -1.0 } else { 0.0 });
+            gl.uniform_1_f32(self.mesh_u.alpha.as_ref(), if xray { 0.28 } else { 1.0 });
+            gl.uniform_1_f32(self.mesh_u.pass.as_ref(), if xray { -1.0 } else { 0.0 });
             gl.bind_vertex_array(Some(self.mesh_vao));
             if xray {
                 gl.enable(glow::BLEND);
@@ -405,7 +668,7 @@ impl Renderer {
             }
             // Стекло — вторым проходом, с прозрачностью и без записи глубины.
             if self.has_glass && !xray && matches!(p.mode, RenderMode::Solid | RenderMode::SolidNoEdges) {
-                gl.uniform_1_f32(pass.as_ref(), 1.0);
+                gl.uniform_1_f32(self.mesh_u.pass.as_ref(), 1.0);
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
                 gl.depth_mask(false);
@@ -421,13 +684,14 @@ impl Renderer {
                 gl.depth_mask(true);
             }
             gl.disable(glow::POLYGON_OFFSET_FILL);
-            // Картинки-подложки: после тела, с проверкой глубины (ближняя часть детали закрывает рисунок);
-            // чуть ближе к глазу, чем плоскость эскиза, — иначе рисунок мерцает на совпадающих гранях.
+            gl.active_texture(glow::TEXTURE1);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+
+            // Картинки-подложки: после тела, с проверкой глубины (ближняя часть детали закрывает рисунок).
             if !self.images.is_empty() {
                 gl.use_program(Some(self.image_program));
-                gl.uniform_matrix_4_f32_slice(gl.get_uniform_location(self.image_program, "u_view_proj").as_ref(), false, &p.view_proj);
-                gl.uniform_1_i32(gl.get_uniform_location(self.image_program, "u_tex").as_ref(), 0);
-                let alpha_loc = gl.get_uniform_location(self.image_program, "u_alpha");
+                gl.uniform_matrix_4_f32_slice(self.image_u.view_proj.as_ref(), false, &p.view_proj);
+                gl.uniform_1_i32(self.image_u.tex.as_ref(), 0);
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
                 gl.depth_mask(false);
@@ -435,7 +699,7 @@ impl Renderer {
                 gl.polygon_offset(-2.0, -2.0);
                 gl.active_texture(glow::TEXTURE0);
                 for img in &self.images {
-                    gl.uniform_1_f32(alpha_loc.as_ref(), img.alpha);
+                    gl.uniform_1_f32(self.image_u.alpha.as_ref(), img.alpha);
                     gl.bind_texture(glow::TEXTURE_2D, Some(img.texture));
                     gl.bind_vertex_array(Some(img.vao));
                     gl.draw_arrays(glow::TRIANGLE_FAN, 0, 4);
@@ -445,19 +709,31 @@ impl Renderer {
                 gl.disable(glow::BLEND);
                 gl.depth_mask(true);
             }
-            if p.mode == RenderMode::SolidNoEdges {
-                gl.bind_vertex_array(None);
-                gl.use_program(None);
-                gl.disable(glow::DEPTH_TEST);
-                gl.enable(glow::BLEND);
-                return;
+
+            if p.mode != RenderMode::SolidNoEdges {
+                gl.use_program(Some(self.edge_program));
+                gl.uniform_matrix_4_f32_slice(self.edge_u.view_proj.as_ref(), false, &p.view_proj);
+                gl.uniform_4_f32(self.edge_u.color.as_ref(), 0.07, 0.08, 0.10, 1.0);
+                gl.bind_vertex_array(Some(self.edge_vao));
+                gl.draw_arrays(glow::LINES, 0, self.edge_vertex_count);
             }
 
-            gl.use_program(Some(self.edge_program));
-            let loc = gl.get_uniform_location(self.edge_program, "u_view_proj");
-            gl.uniform_matrix_4_f32_slice(loc.as_ref(), false, &p.view_proj);
-            gl.bind_vertex_array(Some(self.edge_vao));
-            gl.draw_arrays(glow::LINES, 0, self.edge_vertex_count);
+            // Выделенные и наведённые рёбра рисуются на GPU с тестом глубины.
+            if self.hl_selected_verts > 0 || self.hl_hover_verts > 0 {
+                gl.use_program(Some(self.hl_edge_program));
+                gl.uniform_matrix_4_f32_slice(self.hl_edge_u.view_proj.as_ref(), false, &p.view_proj);
+                gl.uniform_2_f32(self.hl_edge_u.viewport.as_ref(), p.viewport[0].max(1.0), p.viewport[1].max(1.0));
+                gl.uniform_1_f32(self.hl_edge_u.half_width.as_ref(), 1.5);
+                gl.bind_vertex_array(Some(self.hl_edge_vao));
+                if self.hl_selected_verts > 0 {
+                    gl.uniform_4_f32(self.hl_edge_u.color.as_ref(), 60.0 / 255.0, 160.0 / 255.0, 1.0, 1.0);
+                    gl.draw_arrays(glow::TRIANGLES, 0, self.hl_selected_verts);
+                }
+                if self.hl_hover_verts > 0 {
+                    gl.uniform_4_f32(self.hl_edge_u.color.as_ref(), 1.0, 185.0 / 255.0, 70.0 / 255.0, 1.0);
+                    gl.draw_arrays(glow::TRIANGLES, self.hl_selected_verts, self.hl_hover_verts);
+                }
+            }
 
             gl.bind_vertex_array(None);
             gl.use_program(None);

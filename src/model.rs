@@ -1,747 +1,43 @@
 //! Параметрическая модель детали: дерево построения и его пересчёт в тело.
 
+pub use crate::mesh::RenderMesh;
+use crate::mesh::{polyline_dir, polyline_distance, polyline_mid};
+pub use crate::sketch::{
+    arc_center, arc_mid, bulge_through, segment_points, BodyRef, Dim, DimMode, DimRef, PathPoint, Pick, Plane,
+    Relation, RevolveAxis, Sketch, SketchImage, SketchShape, SketchSupport, BODY, BODY_CANDIDATE,
+    EXT_ARC_CENTER_BASE, EXT_MID_BASE, EXT_QUAD_BASE, MIN_SIZE,
+};
 use glam::{DVec2, DVec3};
-use opencascade::primitives::{Edge, Face, Shape, Wire};
+use opencascade::primitives::{Edge, Shape};
 use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::Hasher;
+use std::io::Write;
 use std::rc::Rc;
+use std::sync::Arc;
 
-pub const MIN_SIZE: f64 = 0.01;
 const THROUGH_ALL: f64 = 10_000.0;
-const MESH_TOLERANCE: f64 = 0.02;
 /// Для проверки целостности поверхности хватает грубой сетки — она строится заметно быстрее.
 const TORN_CHECK_TOLERANCE: f64 = 0.08;
 /// Насколько может сместиться центр грани, чтобы она считалась той же самой.
 const FACE_MATCH: f64 = 0.05;
 
-/// Плоскость эскиза: начало и два единичных ортогональных вектора.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Plane {
-    pub origin: DVec3,
-    pub x: DVec3,
-    pub y: DVec3,
-}
+struct HashWriter(DefaultHasher);
 
-impl Plane {
-    pub const TOP: Plane = Plane { origin: DVec3::ZERO, x: DVec3::X, y: DVec3::Y };
-    pub const FRONT: Plane = Plane { origin: DVec3::ZERO, x: DVec3::X, y: DVec3::Z };
-    pub const RIGHT: Plane = Plane { origin: DVec3::ZERO, x: DVec3::Y, y: DVec3::Z };
-
-    pub fn normal(&self) -> DVec3 {
-        self.x.cross(self.y)
+impl Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf);
+        Ok(buf.len())
     }
-
-    pub fn from_normal(origin: DVec3, normal: DVec3) -> Plane {
-        let n = normal.normalize();
-        let x = if n.z.abs() > 0.999 { DVec3::X } else { DVec3::Z.cross(n).normalize() };
-        let y = n.cross(x).normalize();
-        Plane { origin, x, y }
-    }
-
-    pub fn to_world(&self, p: DVec2) -> DVec3 {
-        self.origin + self.x * p.x + self.y * p.y
-    }
-
-    pub fn to_local(&self, p: DVec3) -> DVec2 {
-        let d = p - self.origin;
-        DVec2::new(d.dot(self.x), d.dot(self.y))
-    }
-
-    fn shifted(&self, along_normal: f64) -> Plane {
-        Plane { origin: self.origin + self.normal() * along_normal, ..*self }
-    }
-}
-
-
-/// Точка контура. `bulge` описывает сегмент от этой точки к следующей:
-/// 0 — отрезок, иначе дуга (тангенс четверти её угла; «+» — против часовой стрелки).
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PathPoint {
-    pub x: f64,
-    pub y: f64,
-    #[serde(default)]
-    pub bulge: f64,
-    /// Сегмент от этой точки — линия построения (штриховая): в тело не входит.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub construction: bool,
-}
-
-impl PathPoint {
-    pub fn new(p: DVec2) -> Self {
-        Self { x: p.x, y: p.y, bulge: 0.0, construction: false }
-    }
-
-    pub fn pos(&self) -> DVec2 {
-        DVec2::new(self.x, self.y)
-    }
-}
-
-/// Параметр дуги из `a` в `b`, проходящей через точку `p`.
-pub fn bulge_through(a: DVec2, b: DVec2, p: DVec2) -> f64 {
-    let chord = (b - a).length();
-    let cross = (b - a).perp_dot(p - a);
-    if chord < 1e-9 || cross.abs() < 1e-6 * chord {
-        return 0.0;
-    }
-    let (u, v) = (a - p, b - p);
-    let inscribed = u.perp_dot(v).abs().atan2(u.dot(v));
-    let bulge = (1.0 / (inscribed / 2.0).tan()).min(50.0);
-    if cross < 0.0 {
-        bulge
-    } else {
-        -bulge
-    }
-}
-
-/// Средняя точка дуги.
-pub fn arc_mid(a: DVec2, b: DVec2, bulge: f64) -> DVec2 {
-    let d = b - a;
-    (a + b) * 0.5 + DVec2::new(d.y, -d.x) * (bulge * 0.5)
-}
-
-/// Центр дуги.
-pub fn arc_center(a: DVec2, b: DVec2, bulge: f64) -> DVec2 {
-    let n = DVec2::new(b.y - a.y, a.x - b.x) / (b - a).length();
-    arc_mid(a, b, bulge) - n * arc_radius(a, b, bulge) * bulge.signum()
-}
-
-pub fn arc_radius(a: DVec2, b: DVec2, bulge: f64) -> f64 {
-    (b - a).length() * (1.0 + bulge * bulge) / (4.0 * bulge.abs())
-}
-
-/// Добавляет в `out` точки сегмента `a → b` (без `a`, включая `b`).
-pub fn segment_points(a: DVec2, b: DVec2, bulge: f64, out: &mut Vec<DVec2>) {
-    let chord = (b - a).length();
-    if bulge.abs() < 1e-9 || chord < 1e-9 {
-        out.push(b);
-        return;
-    }
-    let r = arc_radius(a, b, bulge);
-    let n = DVec2::new(b.y - a.y, a.x - b.x) / chord;
-    let center = arc_mid(a, b, bulge) - n * r * bulge.signum();
-    let start = (a.y - center.y).atan2(a.x - center.x);
-    let sweep = 4.0 * bulge.atan();
-    let steps = ((sweep.abs() / (std::f64::consts::TAU / 72.0)).ceil() as usize).max(2);
-    for i in 1..steps {
-        let ang = start + sweep * i as f64 / steps as f64;
-        out.push(center + DVec2::new(ang.cos(), ang.sin()) * r);
-    }
-    out.push(b);
-}
-
-fn point_in_polygon(poly: &[DVec2], p: DVec2) -> bool {
-    let mut inside = false;
-    for w in poly.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
-            inside = !inside;
-        }
-    }
-    inside
-}
-
-fn segment_distance(a: DVec2, b: DVec2, p: DVec2) -> f64 {
-    let d = b - a;
-    let len2 = d.length_squared();
-    let t = if len2 < 1e-18 { 0.0 } else { ((p - a).dot(d) / len2).clamp(0.0, 1.0) };
-    (a + d * t - p).length()
-}
-
-fn segments_cross(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
-    let side = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
-    let (d1, d2, d3, d4) = (side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d));
-    let eps = 1e-9;
-    ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum SketchShape {
-    /// `x`, `y` — левый нижний угол.
-    Rect { x: f64, y: f64, w: f64, h: f64 },
-    Circle { cx: f64, cy: f64, r: f64 },
-    /// Контур из отрезков и дуг.
-    Path { points: Vec<PathPoint>, closed: bool },
-}
-
-impl SketchShape {
-    pub fn is_closed(&self) -> bool {
-        match self {
-            SketchShape::Path { closed, .. } => *closed,
-            _ => true,
-        }
-    }
-
-    /// Характерные точки: вершины контура, углы прямоугольника (с левого нижнего, против часовой), центр окружности.
-    pub fn points(&self) -> Vec<DVec2> {
-        match self {
-            SketchShape::Rect { x, y, w, h } => {
-                [(*x, *y), (x + w, *y), (x + w, y + h), (*x, y + h)].map(|(px, py)| DVec2::new(px, py)).to_vec()
-            }
-            SketchShape::Circle { cx, cy, .. } => vec![DVec2::new(*cx, *cy)],
-            SketchShape::Path { points, .. } => points.iter().map(PathPoint::pos).collect(),
-        }
-    }
-
-    /// Сегмент `i` (от точки `i` к следующей): начало, конец, выпуклость дуги.
-    pub fn segment(&self, i: usize) -> Option<(DVec2, DVec2, f64)> {
-        match self {
-            SketchShape::Rect { .. } => {
-                let c = self.points();
-                (i < 4).then(|| (c[i], c[(i + 1) % 4], 0.0))
-            }
-            SketchShape::Circle { .. } => None,
-            SketchShape::Path { points, closed } => {
-                let n = points.len();
-                let count = if *closed { n } else { n.saturating_sub(1) };
-                (i < count).then(|| (points[i].pos(), points[(i + 1) % n].pos(), points[i].bulge))
-            }
-        }
-    }
-
-    /// Растягивает фигуру от неподвижной точки `anchor`: по X в `sx` раз, по Y в `sy` раз (знак — отражение).
-    pub fn stretch(&mut self, anchor: DVec2, sx: f64, sy: f64) {
-        let map = |p: DVec2| anchor + (p - anchor) * DVec2::new(sx, sy);
-        match self {
-            SketchShape::Rect { x, y, w, h } => {
-                let (a, b) = (map(DVec2::new(*x, *y)), map(DVec2::new(*x + *w, *y + *h)));
-                *x = a.x.min(b.x);
-                *y = a.y.min(b.y);
-                *w = (b.x - a.x).abs();
-                *h = (b.y - a.y).abs();
-            }
-            SketchShape::Circle { cx, cy, r } => {
-                let c = map(DVec2::new(*cx, *cy));
-                (*cx, *cy) = (c.x, c.y);
-                *r *= (sx.abs() + sy.abs()) / 2.0;
-            }
-            SketchShape::Path { points, .. } => {
-                for p in points.iter_mut() {
-                    let q = map(p.pos());
-                    (p.x, p.y) = (q.x, q.y);
-                    // Отражение по одной оси разворачивает и дугу.
-                    if sx * sy < 0.0 {
-                        p.bulge = -p.bulge;
-                    }
-                }
-            }
-        }
-    }
-
-    /// Сегмент `i` — линия построения.
-    pub fn segment_construction(&self, i: usize) -> bool {
-        matches!(self, SketchShape::Path { points, .. } if points.get(i).is_some_and(|p| p.construction))
-    }
-
-    /// Вся фигура состоит из линий построения: в тело она не входит.
-    pub fn is_construction(&self) -> bool {
-        let mut i = 0;
-        while self.segment(i).is_some() {
-            if !self.segment_construction(i) {
-                return false;
-            }
-            i += 1;
-        }
-        i > 0
-    }
-
-    /// Превращает прямоугольник в обычный контур из четырёх отрезков (для поворота, скругления углов).
-    fn make_path(&mut self) {
-        if matches!(self, SketchShape::Rect { .. }) {
-            let points = self.points().into_iter().map(PathPoint::new).collect();
-            *self = SketchShape::Path { points, closed: true };
-        }
-    }
-
-    /// Центр габаритного прямоугольника фигуры.
-    pub fn center(&self) -> DVec2 {
-        let outline = self.outline();
-        let lo = outline.iter().fold(DVec2::splat(f64::INFINITY), |a, b| a.min(*b));
-        let hi = outline.iter().fold(DVec2::splat(f64::NEG_INFINITY), |a, b| a.max(*b));
-        if outline.is_empty() { DVec2::ZERO } else { (lo + hi) * 0.5 }
-    }
-
-    /// Поворот вокруг точки `pivot` на `angle` радиан (против часовой стрелки).
-    pub fn rotate(&mut self, pivot: DVec2, angle: f64) {
-        let rot = DVec2::from_angle(angle);
-        let turn = |p: DVec2| pivot + rot.rotate(p - pivot);
-        self.make_path();
-        match self {
-            SketchShape::Circle { cx, cy, .. } => {
-                let c = turn(DVec2::new(*cx, *cy));
-                (*cx, *cy) = (c.x, c.y);
-            }
-            SketchShape::Path { points, .. } => {
-                for p in points {
-                    let q = turn(p.pos());
-                    (p.x, p.y) = (q.x, q.y);
-                }
-            }
-            SketchShape::Rect { .. } => {}
-        }
-    }
-
-    /// Масштабирование относительно точки `pivot`.
-    pub fn scale(&mut self, pivot: DVec2, factor: f64) -> Result<(), String> {
-        if factor < 1e-3 {
-            return Err("масштаб должен быть больше нуля".into());
-        }
-        let map = |p: DVec2| pivot + (p - pivot) * factor;
-        match self {
-            SketchShape::Rect { x, y, w, h } => {
-                let c = map(DVec2::new(*x, *y));
-                (*x, *y, *w, *h) = (c.x, c.y, *w * factor, *h * factor);
-            }
-            SketchShape::Circle { cx, cy, r } => {
-                let c = map(DVec2::new(*cx, *cy));
-                (*cx, *cy, *r) = (c.x, c.y, *r * factor);
-            }
-            SketchShape::Path { points, .. } => {
-                for p in points {
-                    let q = map(p.pos());
-                    (p.x, p.y) = (q.x, q.y);
-                }
-            }
-        }
+    fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-
-    /// Отражение относительно прямой через `origin` с направлением `dir`.
-    pub fn mirror(&mut self, origin: DVec2, dir: DVec2) {
-        let dir = dir.normalize();
-        let flip = |p: DVec2| origin + dir * (2.0 * (p - origin).dot(dir)) - (p - origin);
-        match self {
-            SketchShape::Rect { x, y, w, h } if dir.x.abs() < 1e-12 || dir.y.abs() < 1e-12 => {
-                let (a, b) = (flip(DVec2::new(*x, *y)), flip(DVec2::new(*x + *w, *y + *h)));
-                (*x, *y) = (a.x.min(b.x), a.y.min(b.y));
-            }
-            SketchShape::Circle { cx, cy, .. } => {
-                let c = flip(DVec2::new(*cx, *cy));
-                (*cx, *cy) = (c.x, c.y);
-            }
-            _ => {
-                self.make_path();
-                if let SketchShape::Path { points, .. } = self {
-                    for p in points {
-                        let q = flip(p.pos());
-                        // Отражение меняет направление обхода дуг.
-                        (p.x, p.y, p.bulge) = (q.x, q.y, -p.bulge);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Контур, отстоящий от этого на `distance` (плюс — наружу, минус — внутрь).
-    pub fn offset(&self, distance: f64) -> Result<SketchShape, String> {
-        const SMALL: &str = "смещение внутрь больше самой фигуры";
-        match self {
-            SketchShape::Rect { x, y, w, h } => {
-                let (w, h) = (w + 2.0 * distance, h + 2.0 * distance);
-                if w < MIN_SIZE || h < MIN_SIZE {
-                    return Err(SMALL.into());
-                }
-                Ok(SketchShape::Rect { x: x - distance, y: y - distance, w, h })
-            }
-            SketchShape::Circle { cx, cy, r } => {
-                if r + distance < MIN_SIZE {
-                    return Err(SMALL.into());
-                }
-                Ok(SketchShape::Circle { cx: *cx, cy: *cy, r: r + distance })
-            }
-            SketchShape::Path { points, closed } => {
-                let n = points.len();
-                if !closed || n < 2 {
-                    return Err("смещать можно только замкнутый контур".into());
-                }
-                let outline = self.outline();
-                let area: f64 = outline.windows(2).map(|w| w[0].perp_dot(w[1])).sum();
-                // Наружу — вправо по ходу обхода, если контур идёт против часовой стрелки.
-                let d = if area >= 0.0 { distance } else { -distance };
-                // Смещённые концы каждого сегмента.
-                let mut ends = Vec::with_capacity(n);
-                for i in 0..n {
-                    let (a, b, bulge) = (points[i].pos(), points[(i + 1) % n].pos(), points[i].bulge);
-                    let chord = b - a;
-                    if chord.length() < 1e-9 {
-                        return Err("в контуре есть совпадающие точки".into());
-                    }
-                    if bulge == 0.0 {
-                        let normal = DVec2::new(chord.y, -chord.x) / chord.length();
-                        ends.push((a + normal * d, b + normal * d));
-                    } else {
-                        let center = arc_center(a, b, bulge);
-                        let radius = arc_radius(a, b, bulge);
-                        let grown = radius + d * bulge.signum();
-                        if grown < MIN_SIZE {
-                            return Err("дуга контура при таком смещении исчезает".into());
-                        }
-                        ends.push((center + (a - center) * (grown / radius), center + (b - center) * (grown / radius)));
-                    }
-                }
-                let mut out = Vec::with_capacity(n);
-                for i in 0..n {
-                    let prev = (i + n - 1) % n;
-                    let (end, start) = (ends[prev].1, ends[i].0);
-                    let pos = if (end - start).length() < 1e-6 {
-                        start // сегменты стыкуются по касательной
-                    } else if points[prev].bulge == 0.0 && points[i].bulge == 0.0 {
-                        let (u, v) = (ends[prev].1 - ends[prev].0, ends[i].1 - ends[i].0);
-                        let cross = u.perp_dot(v);
-                        if cross.abs() < 1e-9 {
-                            start
-                        } else {
-                            ends[prev].0 + u * ((ends[i].0 - ends[prev].0).perp_dot(v) / cross)
-                        }
-                    } else {
-                        return Err("углы между дугой и соседним сегментом пока не смещаются — скруглите их".into());
-                    };
-                    out.push(PathPoint { x: pos.x, y: pos.y, bulge: points[i].bulge, construction: points[i].construction });
-                }
-                // Сегмент, развернувшийся в обратную сторону, — признак того, что контур схлопнулся.
-                let flipped = (0..n).any(|i| {
-                    let was = points[(i + 1) % n].pos() - points[i].pos();
-                    (out[(i + 1) % n].pos() - out[i].pos()).dot(was) <= 1e-9
-                });
-                let shape = SketchShape::Path { points: out, closed: true };
-                if flipped || shape.self_intersects() {
-                    return Err(SMALL.into());
-                }
-                Ok(shape)
-            }
-        }
-    }
-
-    /// Скругляет (`chamfer == false`) или срезает фаской угол контура в точке `vertex`;
-    /// без точки — все углы, где это возможно. Возвращает число обработанных углов.
-    pub fn round_corners(&mut self, vertex: Option<usize>, size: f64, chamfer: bool) -> Result<usize, String> {
-        if size < MIN_SIZE {
-            return Err("размер должен быть больше нуля".into());
-        }
-        if matches!(self, SketchShape::Circle { .. }) {
-            return Err("у окружности нет углов".into());
-        }
-        self.make_path();
-        let SketchShape::Path { points, closed } = self else { unreachable!() };
-        let closed = *closed;
-        let corner = |points: &mut Vec<PathPoint>, i: usize| -> Result<(), String> {
-            let n = points.len();
-            if n < 3 || (!closed && (i == 0 || i + 1 >= n)) {
-                return Err("в этой точке нет угла".into());
-            }
-            let (prev, next) = ((i + n - 1) % n, (i + 1) % n);
-            if points[prev].bulge != 0.0 || points[i].bulge != 0.0 {
-                return Err("угол должен быть между двумя отрезками".into());
-            }
-            let v = points[i].pos();
-            let (to_prev, to_next) = (points[prev].pos() - v, points[next].pos() - v);
-            let (len1, len2) = (to_prev.length(), to_next.length());
-            if len1 < 1e-9 || len2 < 1e-9 {
-                return Err("в контуре есть совпадающие точки".into());
-            }
-            let (u1, u2) = (to_prev / len1, to_next / len2);
-            let angle = u1.dot(u2).clamp(-1.0, 1.0).acos();
-            if angle < 1e-3 || angle > std::f64::consts::PI - 1e-3 {
-                return Err("в этой точке нет угла".into());
-            }
-            // Отступ от вершины вдоль каждой стороны.
-            let cut = if chamfer { size } else { size / (angle / 2.0).tan() };
-            if cut > len1 - MIN_SIZE || cut > len2 - MIN_SIZE {
-                return Err("размер не помещается на сторонах угла".into());
-            }
-            let (p1, p2) = (v + u1 * cut, v + u2 * cut);
-            let bulge = if chamfer {
-                0.0
-            } else {
-                // Дуга поворачивает в ту же сторону, что и контур в этом углу.
-                ((std::f64::consts::PI - angle) / 4.0).tan().copysign((-u1).perp_dot(u2))
-            };
-            points[i] = PathPoint { x: p1.x, y: p1.y, bulge, construction: points[i].construction };
-            points.insert(i + 1, PathPoint::new(p2));
-            Ok(())
-        };
-        match vertex {
-            Some(i) if i < points.len() => corner(points, i).map(|()| 1),
-            Some(_) => Err("точка контура не найдена".into()),
-            None => {
-                let done = (0..points.len()).rev().filter(|&i| corner(points, i).is_ok()).count();
-                if done == 0 {
-                    return Err("подходящих углов нет или размер слишком велик".into());
-                }
-                Ok(done)
-            }
-        }
-    }
-
-    /// Ломаная, приближающая фигуру (у замкнутых первая точка повторяется в конце).
-    pub fn outline(&self) -> Vec<DVec2> {
-        match self {
-            SketchShape::Rect { x, y, w, h } => {
-                [(*x, *y), (x + w, *y), (x + w, y + h), (*x, y + h), (*x, *y)]
-                    .map(|(px, py)| DVec2::new(px, py))
-                    .to_vec()
-            }
-            SketchShape::Circle { cx, cy, r } => (0..=72)
-                .map(|i| {
-                    let a = i as f64 / 72.0 * std::f64::consts::TAU;
-                    DVec2::new(cx + r * a.cos(), cy + r * a.sin())
-                })
-                .collect(),
-            SketchShape::Path { points, closed } => {
-                let mut out = Vec::new();
-                let Some(first) = points.first() else { return out };
-                out.push(first.pos());
-                let count = if *closed { points.len() } else { points.len() - 1 };
-                for i in 0..count {
-                    let next = points[(i + 1) % points.len()];
-                    segment_points(points[i].pos(), next.pos(), points[i].bulge, &mut out);
-                }
-                out
-            }
-        }
-    }
-
-    /// Полностью ли `self` содержит `other` (для определения отверстий в контуре).
-    fn contains(&self, other: &SketchShape) -> bool {
-        let poly = self.outline();
-        other.outline().iter().all(|p| point_in_polygon(&poly, *p))
-    }
-
-    fn self_intersects(&self) -> bool {
-        let o = self.outline();
-        let n = o.len().saturating_sub(1);
-        for i in 0..n {
-            for j in i + 2..n {
-                if i == 0 && j == n - 1 {
-                    continue; // соседние через замыкание
-                }
-                if segments_cross(o[i], o[i + 1], o[j], o[j + 1]) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    pub fn translate(&mut self, d: DVec2) {
-        match self {
-            SketchShape::Rect { x, y, .. } => {
-                *x += d.x;
-                *y += d.y;
-            }
-            SketchShape::Circle { cx, cy, .. } => {
-                *cx += d.x;
-                *cy += d.y;
-            }
-            SketchShape::Path { points, .. } => {
-                for p in points {
-                    p.x += d.x;
-                    p.y += d.y;
-                }
-            }
-        }
-    }
-
-    /// Расстояние от точки до контура фигуры (в единицах эскиза).
-    pub fn outline_distance(&self, p: DVec2) -> f64 {
-        let o = self.outline();
-        match o.len() {
-            0 => f64::INFINITY,
-            1 => (o[0] - p).length(),
-            _ => o.windows(2).map(|w| segment_distance(w[0], w[1], p)).fold(f64::INFINITY, f64::min),
-        }
-    }
-
-    fn wire(&self, plane: &Plane) -> Result<Wire, String> {
-        match self {
-            SketchShape::Rect { x, y, w, h } => {
-                if *w < MIN_SIZE || *h < MIN_SIZE {
-                    return Err("прямоугольник нулевого размера".into());
-                }
-                let pts = [(*x, *y), (x + w, *y), (x + w, y + h), (*x, y + h)]
-                    .map(|(px, py)| plane.to_world(DVec2::new(px, py)));
-                Wire::from_ordered_points(pts).map_err(|e| e.to_string())
-            }
-            SketchShape::Circle { cx, cy, r } => {
-                if *r < MIN_SIZE {
-                    return Err("окружность нулевого радиуса".into());
-                }
-                let edge = Edge::circle(plane.to_world(DVec2::new(*cx, *cy)), plane.normal(), *r);
-                Ok(Wire::from_edges([&edge]))
-            }
-            SketchShape::Path { points, closed } => {
-                if !closed {
-                    return Err("контур не замкнут — завершите его щелчком по первой точке".into());
-                }
-                let n = points.len();
-                if n < 2 || (n == 2 && points.iter().all(|p| p.bulge == 0.0)) {
-                    return Err("в контуре слишком мало сегментов".into());
-                }
-                if (0..n).any(|i| (points[i].pos() - points[(i + 1) % n].pos()).length() < MIN_SIZE) {
-                    return Err("в контуре есть совпадающие точки".into());
-                }
-                if self.self_intersects() {
-                    return Err("контур пересекает сам себя".into());
-                }
-                let edges: Vec<Edge> = (0..n)
-                    .map(|i| {
-                        let (a, b) = (points[i].pos(), points[(i + 1) % n].pos());
-                        if points[i].bulge == 0.0 {
-                            Edge::segment(plane.to_world(a), plane.to_world(b))
-                        } else {
-                            let mid = arc_mid(a, b, points[i].bulge);
-                            Edge::arc(plane.to_world(a), plane.to_world(mid), plane.to_world(b))
-                        }
-                    })
-                    .collect();
-                Ok(Wire::from_edges(edges.iter()))
-            }
-        }
-    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Sketch {
-    pub plane: Plane,
-    pub shapes: Vec<SketchShape>,
-    /// Размеры, поставленные пользователем. Показывают текущее значение; ввод нового меняет геометрию.
-    #[serde(default)]
-    pub dims: Vec<Dim>,
-    /// Картинка-подложка, по которой удобно обводить контуры.
-    #[serde(default)]
-    pub image: Option<SketchImage>,
-    /// Где стоит размерная линия (подпись) у поставленных размеров, как их разместил пользователь.
-    #[serde(default)]
-    pub dim_places: Vec<(Dim, DVec2)>,
-    /// Какие области (номера фигур) вытягивает каждая операция (номер элемента); нет записи — области по умолчанию.
-    #[serde(default)]
-    pub region_sel: Vec<(u64, Vec<usize>)>,
-    /// Точки и отрезки более ранних эскизов в плоскости этого эскиза (обновляется перед показом; в файл не пишется).
-    #[serde(skip)]
-    pub ext_cache: std::collections::HashMap<ExtKey, (DVec2, DVec2)>,
-    /// Рёбра и вершины тела, к которым привязаны размеры этого эскиза: `DimRef::Ext(BODY, номер, 0, это ребро)`.
-    #[serde(default)]
-    pub body_refs: Vec<BodyRef>,
-    /// Рёбра и вершины тела в плоскости эскиза, к которым ещё ничего не привязано (обновляется перед показом):
-    /// в `ext_cache` они под номерами `BODY_CANDIDATE + i`; при постановке размера переходят в `body_refs`.
-    #[serde(skip)]
-    pub body_candidates: Vec<BodyRef>,
-}
-
-/// Прямое ребро или вершина тела, к которым привязан размер эскиза. Хранится положением в мире на момент
-/// привязки; при показе эскиза ищется заново среди рёбер тела в его плоскости (ребро — по направлению
-/// и ближайшей середине, вершина — ближайшая), поэтому размер держится за ребро и после правки тела.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct BodyRef {
-    pub a: DVec3,
-    pub b: DVec3,
-    pub seg: bool,
-}
-
-/// «Номер эскиза» в ключах `ext_cache` для элементов тела (настоящие номера элементов начинаются с 1).
-pub const BODY: u64 = 0;
-/// С этого номера в `ext_cache` идут элементы тела, к которым ещё не привязан ни один размер.
-pub const BODY_CANDIDATE: usize = 1 << 20;
-
-/// Картинка-подложка эскиза. В файле детали хранится только путь к ней.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SketchImage {
-    pub path: String,
-    /// Левый нижний угол картинки в координатах эскиза.
-    pub x: f64,
-    pub y: f64,
-    /// Ширина в миллиметрах; высота получается из пропорций картинки.
-    pub width: f64,
-    pub opacity: f32,
-}
-
-impl Sketch {
-    /// Замкнутые фигуры, из которых можно выбирать области вытягивания (линии построения не в счёт).
-    pub fn region_candidates(&self) -> Vec<usize> {
-        (0..self.shapes.len()).filter(|&i| !self.shapes[i].is_construction() && self.shapes[i].is_closed()).collect()
-    }
-
-    /// Области по умолчанию: внешние контуры и «острова» внутри отверстий (чётная вложенность).
-    pub fn default_regions(&self) -> Vec<usize> {
-        let list = self.region_candidates();
-        list.iter()
-            .copied()
-            .filter(|&i| list.iter().filter(|&&j| j != i && self.shapes[j].contains(&self.shapes[i])).count() % 2 == 0)
-            .collect()
-    }
-
-    /// Области, выбранные для операции; `None` — по умолчанию.
-    pub fn regions_of(&self, feature: u64) -> Option<&[usize]> {
-        self.region_sel.iter().find(|(f, _)| *f == feature).map(|(_, l)| l.as_slice())
-    }
-
-    /// Области, которые вытянет операция: выбранные или по умолчанию.
-    pub fn active_regions(&self, feature: u64) -> Vec<usize> {
-        self.regions_of(feature).map(<[usize]>::to_vec).unwrap_or_else(|| self.default_regions())
-    }
-
-    /// Включает или выключает область `shape` в операции `feature`.
-    pub fn toggle_region(&mut self, feature: u64, shape: usize) {
-        let mut list = self.active_regions(feature);
-        match list.iter().position(|&i| i == shape) {
-            Some(at) => drop(list.remove(at)),
-            None => list.push(shape),
-        }
-        list.sort_unstable();
-        self.region_sel.retain(|(f, _)| *f != feature);
-        if list != self.default_regions() {
-            self.region_sel.push((feature, list));
-        }
-    }
-
-    /// Возвращает операции области по умолчанию.
-    pub fn reset_regions(&mut self, feature: u64) {
-        self.region_sel.retain(|(f, _)| *f != feature);
-    }
-
-    /// Тела-призмы из выбранных областей эскиза: область — фигура без вложенных в неё фигур (они — отверстия).
-    /// `regions` — номера фигур; `None` — по умолчанию.
-    fn prisms(&self, dir: DVec3, regions: Option<&[usize]>) -> Result<Vec<Shape>, String> {
-        // Линии построения в тело не входят.
-        let list: Vec<(usize, &SketchShape)> =
-            self.shapes.iter().enumerate().filter(|(_, s)| !s.is_construction()).collect();
-        if list.is_empty() {
-            return Err("эскиз пуст".into());
-        }
-        if list.iter().any(|(_, s)| !s.is_closed()) {
-            return Err("в эскизе есть незамкнутый контур — завершите его щелчком по первой точке".into());
-        }
-        let n = list.len();
-        let depth: Vec<usize> = (0..n)
-            .map(|i| (0..n).filter(|&j| j != i && list[j].1.contains(list[i].1)).count())
-            .collect();
-        let chosen: Vec<usize> = (0..n)
-            .filter(|&i| match regions {
-                None => depth[i] % 2 == 0,
-                Some(r) => r.contains(&list[i].0),
-            })
-            .collect();
-        if chosen.is_empty() {
-            return Err("не выбрано ни одной области эскиза".into());
-        }
-        let dir_unit = dir.normalize();
-        // Отверстия вытягиваем с запасом в обе стороны, чтобы булева операция была устойчивой.
-        let hole_plane = self.plane.shifted(-dir_unit.dot(self.plane.normal()));
-        let hole_dir = dir + dir_unit * 2.0;
-
-        let mut out = Vec::new();
-        for i in chosen {
-            let face = Face::from_wire(&list[i].1.wire(&self.plane)?);
-            let mut solid: Shape = face.extrude(dir).into();
-            for k in 0..n {
-                if depth[k] == depth[i] + 1 && list[i].1.contains(list[k].1) {
-                    let hole_face = Face::from_wire(&list[k].1.wire(&hole_plane)?);
-                    let hole: Shape = hole_face.extrude(hole_dir).into();
-                    solid = solid.subtract(&hole).shape;
-                }
-            }
-            out.push(solid);
-        }
-        Ok(out)
-    }
+fn hash_serde<T: Serialize>(value: &T) -> u64 {
+    let mut hw = HashWriter(DefaultHasher::new());
+    let _ = serde_json::to_writer(&mut hw, value);
+    hw.0.finish()
 }
 
 /// Склеивает фигуры попарно (дерево), чтобы каждая склейка работала с небольшими телами.
@@ -760,949 +56,74 @@ fn fuse_all(mut shapes: Vec<Shape>) -> Option<Shape> {
     shapes.pop()
 }
 
-/// Элемент эскиза, к которому привязывается размер.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum DimRef {
-    /// Начало координат эскиза.
-    Origin,
-    /// Характерная точка фигуры: (фигура, номер в `SketchShape::points`).
-    Point(usize, usize),
-    /// Сегмент контура или сторона прямоугольника: (фигура, номер сегмента).
-    Segment(usize, usize),
-    Circle(usize),
-    /// Элемент более раннего эскиза (он только измеряется, не двигается): (эскиз, фигура, номер, это сегмент).
-    Ext(u64, usize, usize, bool),
+/// Способ задания вспомогательной плоскости в 3D-пространстве.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PlaneDef {
+    /// По трём неколлинеарным точкам: первая — начало координат, направление на вторую — ось X.
+    ThreePoints([DVec3; 3]),
+    /// По точке и прямой линии (двум концам отрезка/ребра).
+    PointAndLine { point: DVec3, line_a: DVec3, line_b: DVec3 },
 }
 
-/// Ключ элемента более раннего эскиза: (эскиз, фигура, номер точки или сегмента, это сегмент).
-pub type ExtKey = (u64, usize, usize, bool);
-
-/// Нельзя двигать при подгонке размера: начало координат и элементы других эскизов.
-fn immovable(r: DimRef) -> bool {
-    matches!(r, DimRef::Origin | DimRef::Ext(..))
+fn default_true() -> bool {
+    true
 }
 
-/// Точка, которую стрелкой выбирают для связи: обычная точка (или начало координат) либо середина сегмента.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Pick {
-    Ref(DimRef),
-    /// Середина сегмента: (фигура, номер сегмента).
-    Mid(usize, usize),
-    /// Неподвижная точка вне эскиза в его координатах: середина отрезка более раннего эскиза,
-    /// вершина или середина ребра тела в плоскости эскиза. Нужна только для однократной связи.
-    Fixed(DVec2),
+/// Вспомогательная плоскость для создания эскизов под произвольным углом или смещением.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DatumPlane {
+    pub plane: Plane,
+    pub def: PlaneDef,
+    #[serde(default = "default_true")]
+    pub visible: bool,
 }
 
-/// Как измеряется расстояние между двумя точками.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum DimMode {
-    Aligned,
-    Horizontal,
-    Vertical,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub enum Dim {
-    /// Длина отрезка, радиус дуги, сторона прямоугольника или диаметр окружности.
-    Size(DimRef),
-    /// Расстояние между двумя элементами. При вводе значения первый остаётся на месте, сдвигается второй.
-    Distance(DimRef, DimRef, DimMode),
-    /// Угол между двумя отрезками в градусах (0…180). При вводе значения поворачивается второй.
-    Angle(DimRef, DimRef),
-}
-
-/// Взаимосвязь двух элементов эскиза. Применяется один раз: второй элемент подгоняется под первый.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Relation {
-    Parallel,
-    Perpendicular,
-    Collinear,
-    Coincident,
-    /// Точка в середине отрезка.
-    Midpoint,
-    /// Две точки на одной горизонтали (одинаковая Y).
-    Horizontal,
-    /// Две точки на одной вертикали (одинаковая X).
-    Vertical,
-}
-
-impl Relation {
-    pub fn name(self) -> &'static str {
-        match self {
-            Relation::Parallel => "Параллельно",
-            Relation::Perpendicular => "Перпендикулярно",
-            Relation::Collinear => "Коллинеарно",
-            Relation::Coincident => "Совпадение",
-            Relation::Midpoint => "Середина отрезка",
-            Relation::Horizontal => "Горизонтально",
-            Relation::Vertical => "Вертикально",
-        }
-    }
-}
-
-/// Точка или прямая, которую задаёт элемент, — для размеров-расстояний.
-enum RefGeom {
-    Point(DVec2),
-    Line(DVec2, DVec2),
-}
-
-const DIM_GONE: &str = "элемент размера больше не существует";
-const DIM_SHARED: &str = "элементы размера имеют общую точку — расстояние между ними задать нельзя";
-
-fn closer(best: &mut Option<(f64, DimRef)>, tol: f64, d: f64, r: DimRef) {
-    if d < tol && best.map_or(true, |(bd, _)| d < bd) {
-        *best = Some((d, r));
-    }
-}
-
-/// Параметр дуги с теми же концами и направлением, но радиусом `radius`.
-fn bulge_for_radius(a: DVec2, b: DVec2, bulge: f64, radius: f64) -> Result<f64, String> {
-    let half = (b - a).length() / 2.0;
-    if radius < half - 1e-9 {
-        return Err(format!("радиус не может быть меньше половины хорды ({half:.2} мм)"));
-    }
-    let minor = 2.0 * (half / radius).min(1.0).asin();
-    // Дуга больше полуокружности остаётся «большой».
-    let sweep = if bulge.abs() > 1.0 { std::f64::consts::TAU - minor } else { minor };
-    Ok((sweep / 4.0).tan().copysign(bulge))
-}
-
-/// Сдвигает точки `start` контура на `d`, по возможности сохраняя направления соседних сегментов:
-/// сдвиг передаётся по цепочке дальше, пока не встретится отрезок, параллельный `d`
-/// (он просто меняет длину), или конец незамкнутого контура. Точки `anchors` неподвижны.
-fn shift_chain(
-    points: &mut [PathPoint],
-    closed: bool,
-    start: &[usize],
-    anchors: &[usize],
-    d: DVec2,
-) -> Result<(), String> {
-    if start.iter().any(|i| anchors.contains(i)) {
-        return Err(DIM_SHARED.into());
-    }
-    let n = points.len();
-    if d.length() < 1e-12 {
-        return Ok(());
-    }
-    let mut moved = vec![false; n];
-    for &i in start {
-        moved[i] = true;
-    }
-    let absorbs = |seg: usize| {
-        let e = points[(seg + 1) % n].pos() - points[seg].pos();
-        points[seg].bulge == 0.0 && e.length() > 1e-9 && e.perp_dot(d).abs() < 1e-6 * e.length() * d.length()
-    };
-    for &s in start {
-        for forward in [true, false] {
-            let mut tail = Vec::new();
-            let mut i = s;
-            let keep = loop {
-                if !closed && (if forward { i + 1 >= n } else { i == 0 }) {
-                    break true;
+impl DatumPlane {
+    /// Вычисляет ортонормированный базис плоскости по заданию `def`.
+    pub fn compute(def: &PlaneDef) -> Result<Plane, String> {
+        match *def {
+            PlaneDef::ThreePoints([p0, p1, p2]) => {
+                let v1 = p1 - p0;
+                let v2 = p2 - p0;
+                let n = v1.cross(v2);
+                if v1.length() < 1e-6 || n.length() < 1e-6 {
+                    return Err("три точки лежат на одной прямой или совпадают — плоскость не определена".into());
                 }
-                let next = if forward { (i + 1) % n } else { (i + n - 1) % n };
-                if moved[next] || tail.contains(&next) {
-                    break true;
+                let x = v1.normalize();
+                let n = n.normalize();
+                let y = n.cross(x).normalize();
+                Ok(Plane { origin: p0, x, y })
+            }
+            PlaneDef::PointAndLine { point, line_a, line_b } => {
+                let dir = line_b - line_a;
+                if dir.length() < 1e-6 {
+                    return Err("длина опорной линии слишком мала".into());
                 }
-                // Упёрлись в неподвижную точку — цепочку не трогаем, меняется только соседний сегмент.
-                if anchors.contains(&next) {
-                    break false;
+                let v2 = point - line_a;
+                let n = dir.cross(v2);
+                if n.length() < 1e-6 {
+                    return Err("точка лежит на выбранной линии — плоскость не определена".into());
                 }
-                if absorbs(if forward { i } else { next }) {
-                    break true;
-                }
-                tail.push(next);
-                i = next;
-            };
-            if keep {
-                for i in tail {
-                    moved[i] = true;
-                }
-            }
-        }
-    }
-    for (p, m) in points.iter_mut().zip(moved) {
-        if m {
-            p.x += d.x;
-            p.y += d.y;
-        }
-    }
-    Ok(())
-}
-
-impl Sketch {
-    pub fn new(plane: Plane, shapes: Vec<SketchShape>) -> Self {
-        Self {
-            plane,
-            shapes,
-            dims: Vec::new(),
-            image: None,
-            dim_places: Vec::new(),
-            region_sel: Vec::new(),
-            ext_cache: Default::default(),
-            body_refs: Vec::new(),
-            body_candidates: Vec::new(),
-        }
-    }
-
-    /// Удаляет фигуру вместе с её размерами; размеры остальных фигур остаются на своих местах.
-    pub fn remove_shape(&mut self, index: usize) {
-        if index >= self.shapes.len() {
-            return;
-        }
-        self.shapes.remove(index);
-        // Выбранные области остаются теми же, хотя номера фигур сдвинулись.
-        for (_, list) in &mut self.region_sel {
-            list.retain(|&i| i != index);
-            list.iter_mut().for_each(|i| *i -= usize::from(*i > index));
-        }
-        let shift = |s: usize| (s != index).then(|| if s > index { s - 1 } else { s });
-        let fix = |r: DimRef| match r {
-            DimRef::Origin => Some(r),
-            DimRef::Point(s, i) => shift(s).map(|s| DimRef::Point(s, i)),
-            DimRef::Segment(s, i) => shift(s).map(|s| DimRef::Segment(s, i)),
-            DimRef::Circle(s) => shift(s).map(DimRef::Circle),
-            DimRef::Ext(..) => Some(r),
-        };
-        self.dims = self
-            .dims
-            .iter()
-            .filter_map(|dim| match *dim {
-                Dim::Size(r) => fix(r).map(Dim::Size),
-                Dim::Distance(a, b, mode) => Some(Dim::Distance(fix(a)?, fix(b)?, mode)),
-                Dim::Angle(a, b) => Some(Dim::Angle(fix(a)?, fix(b)?)),
-            })
-            .collect();
-    }
-
-    /// Скругляет или срезает только указанные углы фигуры `index`. Если хоть один угол не получается,
-    /// фигура остаётся как была, а ошибка говорит почему.
-    pub fn round_corner_set(&mut self, index: usize, vertices: &[usize], size: f64, chamfer: bool) -> Result<usize, String> {
-        let backup = (self.shapes.get(index).ok_or("фигура не найдена")?.clone(), self.dims.clone());
-        // С большего номера: вставка новой точки сдвигает только следующие за ней номера.
-        let mut order: Vec<usize> = vertices.to_vec();
-        order.sort_unstable_by(|a, b| b.cmp(a));
-        order.dedup();
-        let mut done = 0;
-        for v in order {
-            match self.round_corners(index, Some(v), size, chamfer) {
-                Ok(n) => done += n,
-                Err(e) => {
-                    self.shapes[index] = backup.0;
-                    self.dims = backup.1;
-                    return Err(format!("точка {}: {e}", v + 1));
-                }
-            }
-        }
-        Ok(done)
-    }
-
-    /// Скругляет или срезает углы фигуры `index` (см. `SketchShape::round_corners`).
-    pub fn round_corners(
-        &mut self,
-        index: usize,
-        vertex: Option<usize>,
-        size: f64,
-        chamfer: bool,
-    ) -> Result<usize, String> {
-        let done = self.shapes.get_mut(index).ok_or("фигура не найдена")?.round_corners(vertex, size, chamfer)?;
-        // Номера точек фигуры сдвинулись — её размеры больше ни к чему не привязаны.
-        let on_shape = |r: DimRef| matches!(r, DimRef::Point(s, _) | DimRef::Segment(s, _) | DimRef::Circle(s) if s == index);
-        self.dims.retain(|dim| match *dim {
-            Dim::Size(r) => !on_shape(r),
-            Dim::Distance(a, b, _) | Dim::Angle(a, b) => !on_shape(a) && !on_shape(b),
-        });
-        Ok(done)
-    }
-
-    /// Копии фигуры `index` сеткой `columns` × `rows` с шагами `step` (сама фигура — первая в сетке).
-    /// Возвращает число добавленных копий.
-    pub fn pattern_grid(&mut self, index: usize, columns: usize, rows: usize, step: DVec2) -> Result<usize, String> {
-        let shape = self.shapes.get(index).ok_or("фигура не найдена")?.clone();
-        if columns == 0 || rows == 0 || columns * rows < 2 {
-            return Err("в массиве должно быть хотя бы две фигуры".into());
-        }
-        if columns * rows > 1000 {
-            return Err("слишком много копий".into());
-        }
-        for row in 0..rows {
-            for column in 0..columns {
-                if row + column > 0 {
-                    let mut copy = shape.clone();
-                    copy.translate(DVec2::new(step.x * column as f64, step.y * row as f64));
-                    self.shapes.push(copy);
-                }
-            }
-        }
-        Ok(columns * rows - 1)
-    }
-
-    /// Круговой массив: `count` фигур (вместе с исходной) вокруг `center` в секторе `sweep` градусов.
-    /// При полном круге фигуры расставляются равномерно, иначе первая и последняя стоят на краях сектора.
-    pub fn pattern_circle(&mut self, index: usize, count: usize, center: DVec2, sweep: f64) -> Result<usize, String> {
-        let shape = self.shapes.get(index).ok_or("фигура не найдена")?.clone();
-        if !(2..=1000).contains(&count) {
-            return Err("в массиве должно быть от 2 до 1000 фигур".into());
-        }
-        let full = (sweep.abs() - 360.0).abs() < 1e-9;
-        let step = sweep.to_radians() / if full { count as f64 } else { (count - 1) as f64 };
-        for k in 1..count {
-            let mut copy = shape.clone();
-            copy.rotate(center, step * k as f64);
-            self.shapes.push(copy);
-        }
-        Ok(count - 1)
-    }
-
-    /// Ставит размер в эскиз (повторно тот же размер не добавляется). Возвращает его номер.
-    /// Ставит размер (если такого ещё нет) и возвращает его номер. Элементы тела, к которым размер
-    /// привязан впервые, запоминаются в `body_refs` — поэтому записанный размер может отличаться
-    /// от переданного: берите его из `dims` по возвращённому номеру.
-    pub fn store_dim(&mut self, dim: Dim) -> usize {
-        let dim = match dim {
-            Dim::Size(r) => Dim::Size(self.keep_body_ref(r)),
-            Dim::Distance(a, b, mode) => Dim::Distance(self.keep_body_ref(a), self.keep_body_ref(b), mode),
-            Dim::Angle(a, b) => Dim::Angle(self.keep_body_ref(a), self.keep_body_ref(b)),
-        };
-        match self.dims.iter().position(|d| *d == dim) {
-            Some(i) => i,
-            None => {
-                self.dims.push(dim);
-                self.dims.len() - 1
+                let x = dir.normalize();
+                let n = n.normalize();
+                let y = n.cross(x).normalize();
+                Ok(Plane { origin: line_a, x, y })
             }
         }
     }
 
-    /// Размер одного элемента: у отрезка — расстояние между его концами (его можно мерить
-    /// напрямую, по X или по Y), у дуги — радиус, у окружности — диаметр.
-    pub fn element_dim(&self, r: DimRef) -> Option<Dim> {
-        match r {
-            DimRef::Segment(s, i) => {
-                let shape = self.shapes.get(s)?;
-                let (_, _, bulge) = shape.segment(i)?;
-                Some(if bulge == 0.0 {
-                    let next = (i + 1) % shape.points().len();
-                    Dim::Distance(DimRef::Point(s, i), DimRef::Point(s, next), DimMode::Aligned)
-                } else {
-                    Dim::Size(r)
-                })
-            }
-            DimRef::Circle(_) => self.dim_value(&Dim::Size(r)).map(|_| Dim::Size(r)),
-            _ => None,
-        }
-    }
-
-    /// Прямой отрезок рядом с точкой `p`: (фигура, номер сегмента).
-    pub fn nearest_line(&self, p: DVec2, tol: f64) -> Option<(usize, usize)> {
-        let mut best: Option<(f64, (usize, usize))> = None;
-        for (s, shape) in self.shapes.iter().enumerate() {
-            let mut i = 0;
-            while let Some((a, b, bulge)) = shape.segment(i) {
-                let d = segment_distance(a, b, p);
-                if bulge == 0.0 && d < tol && best.is_none_or(|(bd, _)| d < bd) {
-                    best = Some((d, (s, i)));
-                }
-                i += 1;
-            }
-        }
-        best.map(|(_, r)| r)
-    }
-
-    /// Делает отрезок линией построения или возвращает его в контур.
-    pub fn set_construction(&mut self, shape: usize, seg: usize, on: bool) -> Result<(), String> {
-        let sh = self.shapes.get_mut(shape).ok_or(DIM_GONE)?;
-        sh.segment(seg).ok_or(DIM_GONE)?;
-        sh.make_path();
-        let SketchShape::Path { points, .. } = sh else { return Err(DIM_GONE.into()) };
-        points[seg].construction = on;
-        Ok(())
-    }
-
-    /// Делает отрезок горизонтальным или вертикальным: его конец уходит на ось, длина сохраняется.
-    pub fn make_axis(&mut self, shape: usize, seg: usize, horizontal: bool) -> Result<(), String> {
-        let sh = self.shapes.get_mut(shape).ok_or(DIM_GONE)?;
-        let (a, b, bulge) = sh.segment(seg).ok_or(DIM_GONE)?;
-        if bulge != 0.0 {
-            return Err("это дуга, а не отрезок".into());
-        }
-        let d = b - a;
-        let len = d.length();
-        let dir = if horizontal { DVec2::new(d.x.signum_or(1.0), 0.0) } else { DVec2::new(0.0, d.y.signum_or(1.0)) };
-        let end = a + dir * len;
-        if (end - b).length() < 1e-12 {
-            return Ok(());
-        }
-        sh.make_path();
-        let SketchShape::Path { points, .. } = sh else { return Err(DIM_GONE.into()) };
-        let n = points.len();
-        let j = (seg + 1) % n;
-        (points[j].x, points[j].y) = (end.x, end.y);
-        Ok(())
-    }
-
-    /// Положение выбранной точки.
-    pub fn pick_pos(&self, pick: Pick) -> Option<DVec2> {
-        match pick {
-            Pick::Ref(r) => match self.ref_geom(r)? {
-                RefGeom::Point(q) => Some(q),
-                RefGeom::Line(..) => None,
-            },
-            Pick::Mid(s, i) => {
-                let (a, b, bulge) = self.shapes.get(s)?.segment(i)?;
-                Some(if bulge == 0.0 { (a + b) * 0.5 } else { arc_mid(a, b, bulge) })
-            }
-            Pick::Fixed(p) => Some(p),
-        }
-    }
-
-    /// Элемент тела без привязки (`BODY_CANDIDATE + i`) становится постоянной ссылкой в `body_refs`.
-    fn keep_body_ref(&mut self, r: DimRef) -> DimRef {
-        let DimRef::Ext(BODY, k, i, seg) = r else { return r };
-        let Some(candidate) = k.checked_sub(BODY_CANDIDATE).and_then(|c| self.body_candidates.get(c).copied()) else {
-            return r;
-        };
-        let m = match self.body_refs.iter().position(|x| *x == candidate) {
-            Some(m) => m,
-            None => {
-                self.body_refs.push(candidate);
-                self.body_refs.len() - 1
-            }
-        };
-        if let Some(geom) = self.ext_cache.get(&(BODY, k, i, seg)).copied() {
-            self.ext_cache.insert((BODY, m, i, seg), geom);
-        }
-        DimRef::Ext(BODY, m, i, seg)
-    }
-
-    /// Середины отрезков более ранних эскизов в плоскости этого эскиза (см. `ext_cache`).
-    pub fn ext_midpoints(&self) -> Vec<DVec2> {
-        self.ext_cache.iter().filter(|(k, _)| k.3).map(|(_, (a, b))| (*a + *b) * 0.5).collect()
-    }
-
-    /// Выбираемая точка рядом с `p`: сначала точки контура и начало координат, потом середины сегментов.
-    pub fn pick_point(&self, p: DVec2, tol: f64) -> Option<Pick> {
-        if let Some(r @ (DimRef::Point(..) | DimRef::Origin | DimRef::Ext(_, _, _, false))) = self.pick_ref(p, tol) {
-            return Some(Pick::Ref(r));
-        }
-        let mut best: Option<(f64, Pick)> = None;
-        for (s, shape) in self.shapes.iter().enumerate() {
-            let mut i = 0;
-            while shape.segment(i).is_some() {
-                let pick = Pick::Mid(s, i);
-                if let Some(q) = self.pick_pos(pick) {
-                    let d = (q - p).length();
-                    if d < tol && best.is_none_or(|(bd, _)| d < bd) {
-                        best = Some((d, pick));
-                    }
-                }
-                i += 1;
-            }
-        }
-        best.map(|(_, pick)| pick)
-    }
-
-    /// Совмещает две выбранные точки или ставит их на одну горизонталь или вертикаль.
-    /// Первая остаётся на месте, вторая (вместе с отрезком или фигурой) сдвигается.
-    pub fn align(&mut self, a: Pick, b: Pick, relation: Relation) -> Result<(), String> {
-        let (Some(pa), Some(pb)) = (self.pick_pos(a), self.pick_pos(b)) else { return Err(DIM_GONE.into()) };
-        let d = match relation {
-            Relation::Coincident => pa - pb,
-            Relation::Horizontal => DVec2::new(0.0, pa.y - pb.y),
-            Relation::Vertical => DVec2::new(pa.x - pb.x, 0.0),
-            _ => return Err("для точек есть совпадение, горизонталь и вертикаль".into()),
-        };
-        if d.length() < 1e-12 {
-            return Ok(());
-        }
-        let as_ref = |p: Pick| match p {
-            Pick::Ref(r) => r,
-            Pick::Mid(s, i) => DimRef::Segment(s, i),
-            // Неподвижна, как начало координат: подгоняется другая точка.
-            Pick::Fixed(_) => DimRef::Origin,
-        };
-        self.nudge(as_ref(a), as_ref(b), d, None)
-    }
-
-    /// Сдвигает `b` на `d` относительно `a`; если `b` неподвижен (начало координат, другой эскиз) —
-    /// вместо него на `-d` сдвигается `a`.
-    fn nudge(&mut self, a: DimRef, b: DimRef, d: DVec2, except: Option<&Dim>) -> Result<(), String> {
-        let (mover, other, delta) = match (immovable(a), immovable(b)) {
-            (true, true) => return Err("оба элемента неподвижны — ничего двигать".into()),
-            (_, true) => (a, b, -d),
-            _ => (b, a, d),
-        };
-        // Если другой элемент этой же фигуры уже закреплён размером, фигуру целиком не сдвигаем:
-        // меняется её форма (например, размер прямоугольника), а прежнее условие остаётся в силе.
-        let own = match mover {
-            DimRef::Point(s, _) | DimRef::Segment(s, _) | DimRef::Circle(s) => Some(s),
-            _ => None,
-        };
-        match own.and_then(|s| self.pinned_ref(s, mover, except)) {
-            Some(pin) => self.move_ref(mover, pin, delta),
-            None => self.move_ref(mover, other, delta),
-        }
-    }
-
-    /// Элемент фигуры `shape` (кроме `mover` и общих с ним точек), положение которого уже задано размером
-    /// от чего-то вне фигуры; размер `except` не в счёт — его как раз сейчас меняют.
-    fn pinned_ref(&self, shape: usize, mover: DimRef, except: Option<&Dim>) -> Option<DimRef> {
-        let n = self.shapes.get(shape)?.points().len();
-        if matches!(self.shapes[shape], SketchShape::Circle { .. }) {
-            return None;
-        }
-        let points = |r: DimRef| match r {
-            DimRef::Point(_, i) => vec![i],
-            DimRef::Segment(_, i) => vec![i, (i + 1) % n.max(1)],
-            _ => vec![],
-        };
-        let on_shape = |r: DimRef| matches!(r, DimRef::Point(s, _) | DimRef::Segment(s, _) if s == shape);
-        let mover_points = points(mover);
-        for dim in self.dims.iter().filter(|d| Some(*d) != except) {
-            let Dim::Distance(a, b, _) = dim else { continue };
-            // Размер между двумя элементами одной фигуры — внутренний, он положение не закрепляет.
-            if on_shape(*a) && on_shape(*b) {
-                continue;
-            }
-            for r in [*a, *b] {
-                if on_shape(r) && points(r).iter().all(|p| !mover_points.contains(p)) {
-                    return Some(r);
-                }
-            }
-        }
-        None
-    }
-
-    /// Элемент эскиза рядом с точкой `p`; точки важнее линий.
-    pub fn pick_ref(&self, p: DVec2, tol: f64) -> Option<DimRef> {
-        let mut best = None;
-        for (s, shape) in self.shapes.iter().enumerate() {
-            for (i, q) in shape.points().iter().enumerate() {
-                closer(&mut best, tol, (*q - p).length(), DimRef::Point(s, i));
-            }
-        }
-        closer(&mut best, tol, p.length(), DimRef::Origin);
-        if best.is_none() {
-            for (&(a, s, i, seg), (q, _)) in &self.ext_cache {
-                if !seg {
-                    closer(&mut best, tol, (*q - p).length(), DimRef::Ext(a, s, i, false));
-                }
-            }
-        }
-        if best.is_none() {
-            for (s, shape) in self.shapes.iter().enumerate() {
-                if matches!(shape, SketchShape::Circle { .. }) {
-                    closer(&mut best, tol, shape.outline_distance(p), DimRef::Circle(s));
-                }
-                let mut i = 0;
-                while let Some((a, b, bulge)) = shape.segment(i) {
-                    let mut pts = vec![a];
-                    segment_points(a, b, bulge, &mut pts);
-                    let d = pts.windows(2).map(|w| segment_distance(w[0], w[1], p)).fold(f64::INFINITY, f64::min);
-                    closer(&mut best, tol, d, DimRef::Segment(s, i));
-                    i += 1;
-                }
-            }
-            if best.is_none() {
-                for (&(a, s, i, seg), (q0, q1)) in &self.ext_cache {
-                    if seg {
-                        closer(&mut best, tol, segment_distance(*q0, *q1, p), DimRef::Ext(a, s, i, true));
-                    }
-                }
-            }
-        }
-        best.map(|(_, r)| r)
-    }
-
-    /// Ломаная элемента для подсветки (у точки — одна точка).
-    pub fn ref_outline(&self, r: DimRef) -> Vec<DVec2> {
-        match r {
-            DimRef::Origin => vec![DVec2::ZERO],
-            DimRef::Point(s, i) => {
-                self.shapes.get(s).and_then(|shape| shape.points().get(i).copied()).into_iter().collect()
-            }
-            DimRef::Segment(s, i) => match self.shapes.get(s).and_then(|shape| shape.segment(i)) {
-                Some((a, b, bulge)) => {
-                    let mut pts = vec![a];
-                    segment_points(a, b, bulge, &mut pts);
-                    pts
-                }
-                None => vec![],
-            },
-            DimRef::Circle(s) => match self.shapes.get(s) {
-                Some(shape @ SketchShape::Circle { .. }) => shape.outline(),
-                _ => vec![],
-            },
-            DimRef::Ext(a, s, i, seg) => match self.ext_cache.get(&(a, s, i, seg)) {
-                Some((p, q)) if seg => vec![*p, *q],
-                Some((p, _)) => vec![*p],
-                None => vec![],
-            },
-        }
-    }
-
-    fn ref_geom(&self, r: DimRef) -> Option<RefGeom> {
-        match r {
-            DimRef::Origin => Some(RefGeom::Point(DVec2::ZERO)),
-            DimRef::Point(s, i) => self.shapes.get(s)?.points().get(i).copied().map(RefGeom::Point),
-            DimRef::Segment(s, i) => {
-                let (a, b, bulge) = self.shapes.get(s)?.segment(i)?;
-                (bulge == 0.0 && (b - a).length() > 1e-9).then_some(RefGeom::Line(a, b))
-            }
-            DimRef::Circle(_) => None,
-            DimRef::Ext(a, s, i, seg) => {
-                let (p, q) = *self.ext_cache.get(&(a, s, i, seg))?;
-                if !seg {
-                    Some(RefGeom::Point(p))
-                } else {
-                    ((q - p).length() > 1e-9).then_some(RefGeom::Line(p, q))
-                }
-            }
-        }
-    }
-
-    /// Расстояние со знаком от `a` до `b` и единичное направление, вдоль которого оно измеряется.
-    fn distance_axis(&self, a: DimRef, b: DimRef, mode: DimMode) -> Option<(f64, DVec2)> {
-        let normal = |p: DVec2, q: DVec2| {
-            let d = (q - p).normalize();
-            DVec2::new(-d.y, d.x)
-        };
-        Some(match (self.ref_geom(a)?, self.ref_geom(b)?) {
-            (RefGeom::Point(p), RefGeom::Point(q)) => match mode {
-                DimMode::Horizontal => (q.x - p.x, DVec2::X),
-                DimMode::Vertical => (q.y - p.y, DVec2::Y),
-                DimMode::Aligned => {
-                    let len = (q - p).length();
-                    if len < 1e-9 { (0.0, DVec2::X) } else { (len, (q - p) / len) }
-                }
-            },
-            (RefGeom::Line(p0, p1), RefGeom::Point(q)) => {
-                let n = normal(p0, p1);
-                ((q - p0).dot(n), n)
-            }
-            (RefGeom::Point(p), RefGeom::Line(q0, q1)) => {
-                let n = normal(q0, q1);
-                ((q0 - p).dot(n), n)
-            }
-            (RefGeom::Line(p0, p1), RefGeom::Line(q0, q1)) => {
-                let (d, e) = (p1 - p0, q1 - q0);
-                if d.perp_dot(e).abs() > 1e-6 * d.length() * e.length() {
-                    return None; // не параллельны
-                }
-                let n = normal(p0, p1);
-                ((q0 - p0).dot(n), n)
-            }
-        })
-    }
-
-    /// Размер-расстояние между двумя элементами, если для этой пары он имеет смысл:
-    /// точка–точка, точка–отрезок или два параллельных отрезка. Окружность в паре — это её центр.
-    /// Для непараллельных отрезков получается размер-угол.
-    pub fn pair_dim(&self, a: DimRef, b: DimRef) -> Option<Dim> {
-        let center = |r: DimRef| match r {
-            DimRef::Circle(s) => DimRef::Point(s, 0),
-            r => r,
-        };
-        let (a, b) = (center(a), center(b));
-        if a == b {
-            return None;
-        }
-        let mode = match (self.ref_geom(a)?, self.ref_geom(b)?) {
-            (RefGeom::Point(p), RefGeom::Point(q)) => {
-                let d = (q - p).abs();
-                if d.x >= d.y { DimMode::Horizontal } else { DimMode::Vertical }
-            }
-            _ => DimMode::Aligned,
-        };
-        if self.distance_axis(a, b, mode).is_some() {
-            Some(Dim::Distance(a, b, mode))
-        } else {
-            self.line_angle(a, b).map(|_| Dim::Angle(a, b))
-        }
-    }
-
-    /// Угол поворота от отрезка `a` к отрезку `b` (радианы, со знаком).
-    /// Если у отрезков есть общая вершина, оба считаются направленными от неё — получается угол при вершине.
-    fn line_angle(&self, a: DimRef, b: DimRef) -> Option<f64> {
-        let (RefGeom::Line(p0, p1), RefGeom::Line(q0, q1)) = (self.ref_geom(a)?, self.ref_geom(b)?) else {
-            return None;
-        };
-        let (mut d, mut e) = (p1 - p0, q1 - q0);
-        let same = |u: DVec2, v: DVec2| (u - v).length() < 1e-9;
-        if same(p1, q0) {
-            d = -d;
-        } else if same(p0, q1) {
-            e = -e;
-        } else if same(p1, q1) {
-            (d, e) = (-d, -e);
-        }
-        Some(d.perp_dot(e).atan2(d.dot(e)))
-    }
-
-    /// Взаимосвязи, которые можно наложить на пару элементов (как их вернул `pair_dim`).
-    pub fn relations(&self, a: DimRef, b: DimRef) -> Vec<Relation> {
-        match (self.ref_geom(a), self.ref_geom(b)) {
-            _ if a == b => vec![],
-            (Some(RefGeom::Line(..)), Some(RefGeom::Line(..))) => {
-                vec![Relation::Parallel, Relation::Perpendicular, Relation::Collinear]
-            }
-            (Some(RefGeom::Point(_)), Some(RefGeom::Line(..))) | (Some(RefGeom::Line(..)), Some(RefGeom::Point(_))) => {
-                vec![Relation::Coincident, Relation::Midpoint]
-            }
-            (Some(RefGeom::Point(_)), Some(RefGeom::Point(_))) => {
-                vec![Relation::Coincident, Relation::Horizontal, Relation::Vertical]
-            }
-            _ => vec![],
-        }
-    }
-
-    pub fn apply_relation(&mut self, a: DimRef, b: DimRef, relation: Relation) -> Result<(), String> {
-        match relation {
-            Relation::Coincident => self.set_dim(&Dim::Distance(a, b, DimMode::Aligned), 0.0),
-            Relation::Perpendicular => self.set_dim(&Dim::Angle(a, b), 90.0),
-            // Одинаковая Y (по вертикали расстояние ноль) и одинаковая X.
-            Relation::Horizontal => self.set_dim(&Dim::Distance(a, b, DimMode::Vertical), 0.0),
-            Relation::Vertical => self.set_dim(&Dim::Distance(a, b, DimMode::Horizontal), 0.0),
-            Relation::Midpoint => match (self.ref_geom(a), self.ref_geom(b)) {
-                // Первый элемент остаётся на месте: точка идёт к середине отрезка, а отрезок — к точке.
-                (Some(RefGeom::Line(p, q)), Some(RefGeom::Point(pt))) => self.nudge(a, b, (p + q) * 0.5 - pt, None),
-                (Some(RefGeom::Point(pt)), Some(RefGeom::Line(p, q))) => self.nudge(a, b, pt - (p + q) * 0.5, None),
-                _ => Err("середина — это точка и отрезок".into()),
-            },
-            Relation::Parallel | Relation::Collinear => {
-                // Поворачиваем в ближайшую сторону: сонаправленно или встречно.
-                let angle = self.line_angle(a, b).ok_or(DIM_GONE)?;
-                let target = if angle.abs() < std::f64::consts::FRAC_PI_2 { 0.0 } else { 180.0 };
-                self.set_dim(&Dim::Angle(a, b), target)?;
-                if relation == Relation::Collinear {
-                    self.set_dim(&Dim::Distance(a, b, DimMode::Aligned), 0.0)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Поворачивает отрезок `moving` на `angle` относительно `fixed`. Отрезок другой фигуры
-    /// поворачивает её целиком (вокруг своей середины); внутри одного контура сдвигается один конец отрезка.
-    fn rotate_ref(&mut self, moving: DimRef, fixed: DimRef, angle: f64) -> Result<(), String> {
-        let DimRef::Segment(s, j) = moving else { return Err(DIM_GONE.into()) };
-        let fixed_seg = match fixed {
-            DimRef::Segment(fs, i) if fs == s => Some(i),
-            _ => None,
-        };
-        let shape = self.shapes.get_mut(s).ok_or(DIM_GONE)?;
-        let (q0, q1, _) = shape.segment(j).ok_or(DIM_GONE)?;
-        if matches!(shape, SketchShape::Rect { .. }) {
-            if fixed_seg.is_some() {
-                return Err("стороны прямоугольника всегда параллельны или перпендикулярны".into());
-            }
-            // Повёрнутый прямоугольник хранится как обычный контур.
-            shape.make_path();
-        }
-        let SketchShape::Path { points, .. } = shape else { return Err(DIM_GONE.into()) };
-        let rot = DVec2::from_angle(angle);
-        let turn = |p: &mut PathPoint, pivot: DVec2| {
-            let q = pivot + rot.rotate(p.pos() - pivot);
-            (p.x, p.y) = (q.x, q.y);
-        };
-        match fixed_seg {
-            None => points.iter_mut().for_each(|p| turn(p, (q0 + q1) * 0.5)),
-            Some(i) => {
-                let n = points.len();
-                let (next, anchors) = ((j + 1) % n, [i, (i + 1) % n]);
-                let (pivot, end) = if anchors.contains(&next) { (next, j) } else { (j, next) };
-                if anchors.contains(&end) {
-                    return Err(DIM_SHARED.into());
-                }
-                let center = points[pivot].pos();
-                turn(&mut points[end], center);
-            }
-        }
-        Ok(())
-    }
-
-    /// Можно ли у размера выбирать способ измерения (только расстояние между двумя точками).
-    pub fn dim_has_modes(&self, dim: &Dim) -> bool {
-        match *dim {
-            Dim::Distance(a, b, _) => {
-                matches!((self.ref_geom(a), self.ref_geom(b)), (Some(RefGeom::Point(_)), Some(RefGeom::Point(_))))
-            }
-            _ => false,
-        }
-    }
-
-    /// Текущее значение размера; `None` — если его элементы исчезли или размер к ним неприменим.
-    pub fn dim_value(&self, dim: &Dim) -> Option<f64> {
-        match *dim {
-            Dim::Size(DimRef::Segment(s, i)) => {
-                let (a, b, bulge) = self.shapes.get(s)?.segment(i)?;
-                Some(if bulge == 0.0 { (b - a).length() } else { arc_radius(a, b, bulge) })
-            }
-            Dim::Size(DimRef::Circle(s)) => match self.shapes.get(s)? {
-                SketchShape::Circle { r, .. } => Some(r * 2.0),
-                _ => None,
-            },
-            Dim::Size(_) => None,
-            Dim::Distance(a, b, mode) => self.distance_axis(a, b, mode).map(|(v, _)| v.abs()),
-            Dim::Angle(a, b) => self.line_angle(a, b).map(|v| v.abs().to_degrees()),
-        }
-    }
-
-    /// Место размерной линии размера `dim`, если пользователь его выбрал.
-    pub fn dim_place(&self, dim: &Dim) -> Option<DVec2> {
-        self.dim_places.iter().find(|(d, _)| d == dim).map(|(_, p)| *p)
-    }
-
-    pub fn set_dim_place(&mut self, dim: Dim, place: DVec2) {
-        self.dim_places.retain(|(d, _)| *d != dim);
-        self.dim_places.push((dim, place));
-    }
-
-    /// Размер изменил способ измерения — его место переходит к новому виду размера.
-    pub fn rekey_dim_place(&mut self, old: Dim, new: Dim) {
-        if let Some(place) = self.dim_place(&old) {
-            self.dim_places.retain(|(d, _)| *d != old);
-            self.set_dim_place(new, place);
-        }
-    }
-
-    /// Забывает места размеров, которых в эскизе уже нет.
-    pub fn prune_dim_places(&mut self) {
-        let dims = &self.dims;
-        self.dim_places.retain(|(d, _)| dims.contains(d));
-    }
-
-    /// Отрезок, вдоль которого измеряется расстояние, — для показа на экране.
-    pub fn dim_span(&self, dim: &Dim) -> Option<(DVec2, DVec2)> {
-        let Dim::Distance(a, b, mode) = *dim else { return None };
-        let (signed, axis) = self.distance_axis(a, b, mode)?;
-        let to = match self.ref_geom(b)? {
-            RefGeom::Point(p) => p,
-            RefGeom::Line(p, q) => (p + q) * 0.5,
-        };
-        Some((to - axis * signed, to))
-    }
-
-    /// Задаёт размеру новое значение, меняя геометрию эскиза.
-    pub fn set_dim(&mut self, dim: &Dim, value: f64) -> Result<(), String> {
-        match *dim {
-            Dim::Size(r) => {
-                if value < MIN_SIZE {
-                    return Err("размер должен быть больше нуля".into());
-                }
-                let (s, i) = match r {
-                    DimRef::Segment(s, i) => (s, i),
-                    DimRef::Circle(s) => (s, 0),
-                    _ => return Err(DIM_GONE.into()),
-                };
-                let shape = self.shapes.get_mut(s).ok_or(DIM_GONE)?;
-                let segment = shape.segment(i);
-                match (shape, r) {
-                    (SketchShape::Circle { r, .. }, DimRef::Circle(_)) => *r = value / 2.0,
-                    (SketchShape::Rect { w, h, .. }, DimRef::Segment(..)) if i < 4 => {
-                        *(if i % 2 == 0 { w } else { h }) = value;
-                    }
-                    (SketchShape::Path { points, closed }, DimRef::Segment(..)) => {
-                        let (a, b, bulge) = segment.ok_or(DIM_GONE)?;
-                        let len = (b - a).length();
-                        if bulge != 0.0 {
-                            points[i].bulge = bulge_for_radius(a, b, bulge, value)?;
-                        } else if len < 1e-9 {
-                            return Err("у отрезка нулевой длины нет направления".into());
-                        } else {
-                            let end = (i + 1) % points.len();
-                            shift_chain(points, *closed, &[end], &[i], (b - a) / len * (value - len))?;
-                        }
-                    }
-                    _ => return Err(DIM_GONE.into()),
-                }
-                Ok(())
-            }
-            Dim::Distance(a, b, mode) => {
-                if value < 0.0 {
-                    return Err("расстояние не может быть отрицательным".into());
-                }
-                let (signed, axis) = self.distance_axis(a, b, mode).ok_or(DIM_GONE)?;
-                let sign = if signed < 0.0 { -1.0 } else { 1.0 };
-                let d = axis * (sign * value - signed);
-                if d.length() < 1e-12 {
-                    return Ok(());
-                }
-                // Начало координат и элементы других эскизов неподвижны: двигается тот, что свой.
-                self.nudge(a, b, d, Some(dim))
-            }
-            Dim::Angle(a, b) => {
-                if !(0.0..=180.0).contains(&value) {
-                    return Err("угол должен быть от 0 до 180°".into());
-                }
-                let angle = self.line_angle(a, b).ok_or(DIM_GONE)?;
-                let sign = if angle < 0.0 { -1.0 } else { 1.0 };
-                let turn = sign * value.to_radians() - angle;
-                // Отрезок другого эскиза поворачивать нельзя — поворачивается свой, в обратную сторону.
-                match (immovable(a), immovable(b)) {
-                    (true, true) => Err("оба элемента неподвижны — ничего двигать".into()),
-                    (_, true) => self.rotate_ref(a, b, -turn),
-                    _ => self.rotate_ref(b, a, turn),
-                }
-            }
-        }
-    }
-
-    /// Сдвигает элемент `moving` на `d` относительно `fixed`. Элемент другой фигуры переносит
-    /// её целиком; внутри одной фигуры меняется её форма.
-    fn move_ref(&mut self, moving: DimRef, fixed: DimRef, d: DVec2) -> Result<(), String> {
-        let shape_of = |r: DimRef| match r {
-            DimRef::Origin | DimRef::Ext(..) => None,
-            DimRef::Point(s, _) | DimRef::Segment(s, _) | DimRef::Circle(s) => Some(s),
-        };
-        let s = shape_of(moving).ok_or(DIM_GONE)?;
-        let shape = self.shapes.get_mut(s).ok_or(DIM_GONE)?;
-        if shape_of(fixed) != Some(s) {
-            shape.translate(d);
-            return Ok(());
-        }
-        match shape {
-            SketchShape::Path { points, closed } => {
-                let n = points.len();
-                let ends = |r: DimRef| match r {
-                    DimRef::Point(_, i) => vec![i],
-                    DimRef::Segment(_, i) => vec![i, (i + 1) % n],
-                    _ => vec![],
-                };
-                shift_chain(points, *closed, &ends(moving), &ends(fixed), d)
-            }
-            SketchShape::Rect { x, y, w, h } => {
-                // Стороны прямоугольника: левая, правая, нижняя, верхняя.
-                let sides = |r: DimRef| match r {
-                    DimRef::Point(_, k) => [k == 0 || k == 3, k == 1 || k == 2, k < 2, k >= 2],
-                    DimRef::Segment(_, k) => [k == 3, k == 1, k == 0, k == 2],
-                    _ => [false; 4],
-                };
-                let (moves, fixed) = (sides(moving), sides(fixed));
-                let shift = [d.x, d.x, d.y, d.y];
-                let mut side = [*x, *x + *w, *y, *y + *h];
-                for k in 0..4 {
-                    if moves[k] && shift[k].abs() > 1e-12 {
-                        if fixed[k] {
-                            return Err(DIM_SHARED.into());
-                        }
-                        side[k] += shift[k];
-                    }
-                }
-                if side[1] - side[0] < MIN_SIZE || side[3] - side[2] < MIN_SIZE {
-                    return Err("прямоугольник с таким размером вырождается".into());
-                }
-                (*x, *y, *w, *h) = (side[0], side[2], side[1] - side[0], side[3] - side[2]);
-                Ok(())
-            }
-            SketchShape::Circle { .. } => Err(DIM_SHARED.into()),
-        }
+    pub fn from_def(def: PlaneDef) -> Result<Self, String> {
+        let plane = Self::compute(&def)?;
+        Ok(Self { plane, def, visible: true })
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FeatureKind {
+    Plane(DatumPlane),
     Sketch(Sketch),
     Boss { sketch: u64, depth: f64, flip: bool },
+    Revolve { sketch: u64, angle: f64, axis: RevolveAxis, flip: bool },
     Cut { sketch: u64, depth: f64, through_all: bool, flip: bool },
     /// Рёбра запоминаются точками на них (серединами) в момент выбора.
     Fillet { edges: Vec<DVec3>, radius: f64 },
@@ -1722,15 +143,15 @@ pub struct Feature {
 #[derive(Clone)]
 struct Cached {
     id: u64,
-    /// Исходные данные элемента (см. `Part::feature_key`): пока они те же и не менялись
-    /// предыдущие элементы, результат можно взять готовым.
-    key: String,
+    /// Хэш исходных данных элемента (`Part::feature_key`): пока он совпадает и предыдущие
+    /// элементы не менялись, результат можно взять готовым.
+    key: u64,
     result: Result<Option<Rc<Shape>>, String>,
     /// Сетка тела после этого элемента — строится при первом показе.
-    mesh: Option<Rc<RenderMesh>>,
+    mesh: Option<Arc<RenderMesh>>,
 }
 
-/// Кэш построения: по записи на каждый элемент дерева, по порядку.
+/// Кэш построения OpenCascade: по записи на каждый элемент дерева, по порядку.
 #[derive(Clone, Default)]
 struct Cache(Vec<Cached>);
 
@@ -1740,10 +161,19 @@ impl std::fmt::Debug for Cache {
     }
 }
 
+/// Движок пересчёта B-Rep через OpenCascade: хранит кэш тел и сеток отдельно от данных `Part`,
+/// чтобы саму модель `Part` можно было свободно передавать между потоками.
+#[derive(Default)]
+pub struct CadEngine {
+    cache: Cache,
+}
+
 impl Feature {
     pub fn sketch_ref(&self) -> Option<u64> {
         match self.kind {
-            FeatureKind::Boss { sketch, .. } | FeatureKind::Cut { sketch, .. } => Some(sketch),
+            FeatureKind::Boss { sketch, .. }
+            | FeatureKind::Revolve { sketch, .. }
+            | FeatureKind::Cut { sketch, .. } => Some(sketch),
             _ => None,
         }
     }
@@ -1833,12 +263,10 @@ pub struct Part {
     /// Материал детали целиком.
     #[serde(default)]
     pub material: Material,
-    #[serde(skip)]
-    cache: Cache,
     /// Направления рёбер скруглений и фасок (по номеру элемента): помогают найти те же рёбра,
     /// когда изменение размеров сдвинуло их.
     #[serde(default)]
-    edge_dirs: std::collections::BTreeMap<u64, Vec<DVec3>>,
+    pub edge_dirs: std::collections::BTreeMap<u64, Vec<DVec3>>,
 }
 
 impl Part {
@@ -1862,31 +290,53 @@ impl Part {
         self.features.iter_mut().find(|f| f.id == id)
     }
 
-    /// Точки и отрезки более ранних эскизов в плоскости эскиза `id`: к ним можно привязывать размеры.
+    /// Точки и отрезки более ранних эскизов и тела в плоскости эскиза `id`: к ним можно привязывать размеры.
     /// Заполняет `Sketch::ext_cache`; вызывается перед показом эскиза при редактировании.
-    pub fn refresh_ext(&mut self, id: u64) {
+    pub fn refresh_ext(&mut self, id: u64, mesh: &RenderMesh) {
         let Some(index) = self.features.iter().position(|f| f.id == id) else { return };
         let FeatureKind::Sketch(current) = &self.features[index].kind else { return };
         let plane = current.plane;
         let mut cache = std::collections::HashMap::new();
-        for f in &self.features[..index] {
+        for f in &self.features {
+            if f.id == id {
+                continue;
+            }
             let FeatureKind::Sketch(other) = &f.kind else { continue };
             let local = |p: DVec2| plane.to_local(other.plane.to_world(p));
             for (s, shape) in other.shapes.iter().enumerate() {
                 for (i, p) in shape.points().into_iter().enumerate() {
                     cache.insert((f.id, s, i, false), (local(p), DVec2::ZERO));
                 }
+                if let SketchShape::Circle { cx, cy, r } = *shape {
+                    let c = DVec2::new(cx, cy);
+                    let quads = [
+                        c + DVec2::new(r, 0.0),
+                        c - DVec2::new(r, 0.0),
+                        c + DVec2::new(0.0, r),
+                        c - DVec2::new(0.0, r),
+                    ];
+                    for (qi, qp) in quads.into_iter().enumerate() {
+                        cache.insert((f.id, s, EXT_QUAD_BASE + qi, false), (local(qp), DVec2::ZERO));
+                    }
+                }
                 let mut i = 0;
                 while let Some((a, b, bulge)) = shape.segment(i) {
                     if bulge == 0.0 {
                         cache.insert((f.id, s, i, true), (local(a), local(b)));
+                    }
+                    let mid = if bulge == 0.0 { (a + b) * 0.5 } else { arc_mid(a, b, bulge) };
+                    cache.insert((f.id, s, EXT_MID_BASE + i, false), (local(mid), DVec2::ZERO));
+                    if bulge.abs() > 1e-9 && (b - a).length() > 1e-9 {
+                        cache.insert(
+                            (f.id, s, EXT_ARC_CENTER_BASE + i, false),
+                            (local(arc_center(a, b, bulge)), DVec2::ZERO),
+                        );
                     }
                     i += 1;
                 }
             }
         }
         // Прямые рёбра и вершины тела (каким оно было до этого эскиза), лежащие в плоскости эскиза.
-        let mesh = self.mesh(Some(id));
         let normal = plane.normal();
         let in_plane = |p: DVec3| (p - plane.origin).dot(normal).abs() < 1e-3;
         let (mut lines, mut points): (Vec<(DVec3, DVec3)>, Vec<DVec3>) = (Vec::new(), Vec::new());
@@ -1904,6 +354,27 @@ impl Part {
                 if points.iter().all(|q| (*q - p).length() > 1e-6) {
                     points.push(p);
                 }
+            }
+        }
+        // Контур пересечения плоскости с объёмом тела (когда плоскость проходит сквозь объект).
+        let section = mesh.slice_plane(plane.origin, plane.x, plane.y);
+        for (a2, b2) in &section.edges {
+            if (*b2 - *a2).length() < 0.05 {
+                continue;
+            }
+            let (a, b) = (plane.to_world(*a2), plane.to_world(*b2));
+            let dup = lines.iter().any(|(ea, eb)| {
+                ((*ea - a).length() < 1e-4 && (*eb - b).length() < 1e-4)
+                    || ((*ea - b).length() < 1e-4 && (*eb - a).length() < 1e-4)
+            });
+            if !dup {
+                lines.push((a, b));
+            }
+        }
+        for p2 in &section.vertices {
+            let p = plane.to_world(*p2);
+            if points.iter().all(|q| (*q - p).length() > 1e-4) {
+                points.push(p);
             }
         }
         let local = |p: DVec3| plane.to_local(p);
@@ -1959,6 +430,13 @@ impl Part {
         cache.extend(extra);
         sketch.ext_cache = cache;
         sketch.body_candidates = candidates;
+    }
+
+    pub fn datum_plane(&self, id: u64) -> Option<&DatumPlane> {
+        match &self.feature(id)?.kind {
+            FeatureKind::Plane(p) => Some(p),
+            _ => None,
+        }
     }
 
     pub fn sketch(&self, id: u64) -> Option<&Sketch> {
@@ -2128,101 +606,80 @@ impl Part {
         rows
     }
 
+    /// Быстрый хэш содержимого детали для проверки изменений без выделения JSON-строк.
+    pub fn content_hash(&self) -> u64 {
+        hash_serde(self)
+    }
+
     fn end_index(&self, stop_before: Option<u64>) -> usize {
         stop_before.and_then(|id| self.features.iter().position(|f| f.id == id)).unwrap_or(self.features.len())
     }
 
+    /// Смещает плоскость эскиза вслед за гранью-опорой или вспомогательной плоскостью.
+    fn resolve_sketch_support(&mut self, index: usize, body: Option<&Shape>) {
+        let support = match &self.features[index].kind {
+            FeatureKind::Sketch(s) => s.support,
+            _ => return,
+        };
+        match support {
+            Some(SketchSupport::DatumPlane(pid)) => {
+                if let Some(dp) = self.features[..index].iter().find_map(|f| match &f.kind {
+                    FeatureKind::Plane(p) if f.id == pid => Some(p.plane),
+                    _ => None,
+                }) {
+                    if let FeatureKind::Sketch(sketch) = &mut self.features[index].kind {
+                        sketch.plane = dp;
+                    }
+                }
+            }
+            Some(SketchSupport::Face { point, normal }) => {
+                let Some(body) = body else { return };
+                let best = body
+                    .faces()
+                    .filter(|f| f.normal_at_center().dot(normal) > 0.98)
+                    .map(|f| {
+                        let c = f.center_of_mass();
+                        ((c - point).length(), c)
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                if let Some((_, face_center)) = best {
+                    if let FeatureKind::Sketch(sketch) = &mut self.features[index].kind {
+                        let n = sketch.plane.normal();
+                        let delta = (face_center - sketch.plane.origin).dot(n);
+                        if delta.abs() > 1e-6 {
+                            sketch.plane.origin += n * delta;
+                        }
+                        sketch.support = Some(SketchSupport::Face { point: face_center, normal });
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
     /// Всё, от чего зависит результат элемента, кроме тела до него: его параметры и эскиз.
-    /// У самого эскиза ключ пустой — он ничего не строит, а его изменения видны в ключах операций.
-    fn feature_key(&self, index: usize) -> String {
+    fn feature_key(&self, index: usize) -> u64 {
         let feature = &self.features[index];
-        if matches!(feature.kind, FeatureKind::Sketch(_)) {
-            return String::new();
+        match &feature.kind {
+            FeatureKind::Plane(dp) => return hash_serde(&dp.def),
+            FeatureKind::Sketch(s) => {
+                return if s.support.is_some() { hash_serde(&s.plane) } else { 0 };
+            }
+            _ => {}
         }
         let sketch = feature.sketch_ref().and_then(|id| {
             self.features[..index].iter().find_map(|f| match &f.kind {
                 // Размеры эскиза на тело не влияют.
-                FeatureKind::Sketch(s) if f.id == id => serde_json::to_string(&(&s.plane, &s.shapes, s.regions_of(feature.id))).ok(),
+                FeatureKind::Sketch(s) if f.id == id => Some(hash_serde(&(
+                    &s.plane,
+                    &s.shapes,
+                    s.regions_of(feature.id),
+                    s.region_anchors_of(feature.id),
+                ))),
                 _ => None,
             })
         });
-        format!("{}|{}", serde_json::to_string(&feature.kind).unwrap_or_default(), sketch.unwrap_or_default())
-    }
-
-    /// Пересчёт дерева сверху вниз. `stop_before` — «откат» перед указанным элементом
-    /// (используется при редактировании эскиза). Элементы, у которых не изменились ни они сами,
-    /// ни всё построенное до них, заново не строятся — их результат берётся из кэша.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn rebuild(&mut self, stop_before: Option<u64>) -> Option<Rc<Shape>> {
-        self.rebuild_step(stop_before, usize::MAX).0
-    }
-
-    /// Пересчёт по времени: строит элементы, пока не пройдёт `limit`, и сообщает, на чём остановился.
-    /// Одна сетка на пачку элементов выходит заметно дешевле, чем по сетке на каждый элемент.
-    pub fn rebuild_timed(
-        &mut self,
-        stop_before: Option<u64>,
-        limit: std::time::Duration,
-    ) -> (Option<Rc<Shape>>, Option<usize>) {
-        let start = std::time::Instant::now();
-        loop {
-            let (shape, pending) = self.rebuild_step(stop_before, 1);
-            if pending.is_none() || start.elapsed() >= limit {
-                return (shape, pending);
-            }
-        }
-    }
-
-    /// Пересчёт по частям: строит не больше `budget` элементов, которых нет в кэше, и возвращает
-    /// тело на этот момент и номер элемента, на котором остановился (`None` — всё построено).
-    /// Так интерфейс может показывать, как деталь строится, и не замирает на всё время пересчёта.
-    pub fn rebuild_step(&mut self, stop_before: Option<u64>, budget: usize) -> (Option<Rc<Shape>>, Option<usize>) {
-        let end = self.end_index(stop_before);
-        let mut body: Option<Rc<Shape>> = None;
-        let mut reuse = true;
-        let mut built = 0;
-        for i in 0..end {
-            let id = self.features[i].id;
-            let key = self.feature_key(i);
-            reuse = reuse && self.cache.0.get(i).is_some_and(|c| c.id == id && c.key == key);
-            if !reuse {
-                self.cache.0.truncate(i);
-                // Эскиз ничего не строит и делается мгновенно — в бюджет не входит.
-                if !matches!(self.features[i].kind, FeatureKind::Sketch(_)) {
-                    if built == budget {
-                        return (body, Some(i));
-                    }
-                    built += 1;
-                }
-                let result = self.apply(i, body.as_deref()).map(|shape| shape.map(Rc::new));
-                // Ключ считаем заново: скругление могло переставить свои рёбра.
-                let key = self.feature_key(i);
-                self.cache.0.push(Cached { id, key, result, mesh: None });
-            }
-            let error = match &self.cache.0[i].result {
-                Ok(Some(new_body)) => {
-                    body = Some(new_body.clone());
-                    None
-                }
-                Ok(None) => None,
-                Err(e) => Some(e.clone()),
-            };
-            self.features[i].error = error;
-        }
-        (body, None)
-    }
-
-    /// Сетка тела, построенного последним вызовом `rebuild` с тем же `stop_before`.
-    pub fn mesh(&mut self, stop_before: Option<u64>) -> Rc<RenderMesh> {
-        let end = self.end_index(stop_before).min(self.cache.0.len());
-        let last = self.cache.0[..end].iter_mut().rev().find_map(|c| match &c.result {
-            Ok(Some(shape)) => Some((shape.clone(), &mut c.mesh)),
-            _ => None,
-        });
-        match last {
-            Some((shape, mesh)) => mesh.get_or_insert_with(|| Rc::new(RenderMesh::from_shape(&shape))).clone(),
-            None => Rc::default(),
-        }
+        hash_serde(&(&feature.kind, sketch))
     }
 
     fn apply(&mut self, index: usize, body: Option<&Shape>) -> Result<Option<Shape>, String> {
@@ -2237,6 +694,13 @@ impl Part {
                 .ok_or_else(|| "эскиз не найден".to_string())
         };
         match &kind {
+            FeatureKind::Plane(dp) => {
+                let updated = DatumPlane::compute(&dp.def)?;
+                if let FeatureKind::Plane(cur) = &mut self.features[index].kind {
+                    cur.plane = updated;
+                }
+                Ok(None)
+            }
             FeatureKind::Sketch(_) => Ok(None),
             FeatureKind::Boss { sketch, depth, flip } => {
                 let sketch = find_sketch(*sketch)?;
@@ -2247,7 +711,19 @@ impl Part {
                 let id = self.features[index].id;
                 // Призмы склеиваются между собой (они маленькие), а с деталью — одной операцией:
                 // булева операция над всей деталью на каждую призму отдельно очень дорога.
-                let tool = fuse_all(sketch.prisms(sketch.plane.normal() * *depth * sign, sketch.regions_of(id))?);
+                let tool = fuse_all(sketch.prisms_for_feature(sketch.plane.normal() * *depth * sign, id)?);
+                let result = tool.map(|t| match body {
+                    Some(b) => b.union(&t).shape,
+                    None => t,
+                });
+                Ok(result.map(|s| s.clean()))
+            }
+            FeatureKind::Revolve { sketch, angle, axis, flip } => {
+                let sketch = find_sketch(*sketch)?;
+                let (origin, dir) = sketch.revolve_axis_3d(*axis)?;
+                let sign = if *flip { -1.0 } else { 1.0 };
+                let id = self.features[index].id;
+                let tool = fuse_all(sketch.revolves_for_feature(origin, dir * sign, *angle, id)?);
                 let result = tool.map(|t| match body {
                     Some(b) => b.union(&t).shape,
                     None => t,
@@ -2266,7 +742,7 @@ impl Part {
                 // Вырез по умолчанию идёт вглубь материала — против нормали эскиза.
                 let sign = if *flip { 1.0 } else { -1.0 };
                 let id = self.features[index].id;
-                let tool = fuse_all(sketch.prisms(sketch.plane.normal() * depth * sign, sketch.regions_of(id))?);
+                let tool = fuse_all(sketch.prisms_for_feature(sketch.plane.normal() * depth * sign, id)?);
                 Ok(tool.map(|t| body.subtract(&t).shape.clean()))
             }
             FeatureKind::Fillet { edges, radius: size } | FeatureKind::Chamfer { edges, distance: size } => {
@@ -2307,6 +783,81 @@ impl Part {
                 }
             }
         }
+    }
+}
+
+impl CadEngine {
+    /// Пересчёт дерева сверху вниз. `stop_before` — «откат» перед указанным элементом
+    /// (используется при редактировании эскиза). Элементы, у которых не изменились ни они сами,
+    /// ни всё построенное до них, заново не строятся — их результат берётся из кэша.
+    pub fn rebuild(&mut self, part: &mut Part, stop_before: Option<u64>) -> Option<Rc<Shape>> {
+        self.rebuild_step(part, stop_before, usize::MAX).0
+    }
+
+    /// Пересчёт по частям: строит не больше `budget` элементов, которых нет в кэше, и возвращает
+    /// тело на этот момент и номер элемента, на котором остановился (`None` — всё построено).
+    pub fn rebuild_step(
+        &mut self,
+        part: &mut Part,
+        stop_before: Option<u64>,
+        budget: usize,
+    ) -> (Option<Rc<Shape>>, Option<usize>) {
+        let end = part.end_index(stop_before);
+        let mut body: Option<Rc<Shape>> = None;
+        let mut reuse = true;
+        let mut built = 0;
+        for i in 0..end {
+            let id = part.features[i].id;
+            if !reuse && matches!(part.features[i].kind, FeatureKind::Sketch(_)) {
+                part.resolve_sketch_support(i, body.as_deref());
+            }
+            let key = part.feature_key(i);
+            reuse = reuse && self.cache.0.get(i).is_some_and(|c| c.id == id && c.key == key);
+            if !reuse {
+                self.cache.0.truncate(i);
+                // Эскиз и плоскость ничего не строят и делаются мгновенно — в бюджет не входят.
+                if !matches!(part.features[i].kind, FeatureKind::Sketch(_) | FeatureKind::Plane(_)) {
+                    if built == budget {
+                        return (body, Some(i));
+                    }
+                    built += 1;
+                }
+                let result = part.apply(i, body.as_deref()).map(|shape| shape.map(Rc::new));
+                // Ключ считаем заново: скругление могло переставить свои рёбра.
+                let key = part.feature_key(i);
+                self.cache.0.push(Cached { id, key, result, mesh: None });
+            }
+            let error = match &self.cache.0[i].result {
+                Ok(Some(new_body)) => {
+                    body = Some(new_body.clone());
+                    None
+                }
+                Ok(None) => None,
+                Err(e) => Some(e.clone()),
+            };
+            part.features[i].error = error;
+        }
+        (body, None)
+    }
+
+    /// Сетка тела, построенного последним вызовом `rebuild` с тем же `stop_before`.
+    pub fn mesh(&mut self, part: &Part, stop_before: Option<u64>) -> Arc<RenderMesh> {
+        let end = part.end_index(stop_before).min(self.cache.0.len());
+        let last = self.cache.0[..end].iter_mut().rev().find_map(|c| match &c.result {
+            Ok(Some(shape)) => Some((shape.clone(), &mut c.mesh)),
+            _ => None,
+        });
+        match last {
+            Some((shape, mesh)) => mesh.get_or_insert_with(|| Arc::new(RenderMesh::from_shape(&shape))).clone(),
+            None => Arc::default(),
+        }
+    }
+
+    /// Экспортирует тело (пересчитывая только изменившиеся элементы) в STL или STEP.
+    pub fn export(&mut self, part: &mut Part, stop_before: Option<u64>, path: &str, step: bool) -> Result<(), String> {
+        let shape = self.rebuild(part, stop_before).ok_or("нет тела для экспорта")?;
+        let res = if step { shape.write_step(path) } else { shape.write_stl_with_tolerance(path, 0.01) };
+        res.map_err(|e| format!("ошибка экспорта: {e}"))
     }
 }
 
@@ -2367,39 +918,6 @@ fn blend_edges(
     })
 }
 
-/// Точка на середине ломаной (по длине).
-fn polyline_mid(pts: &[DVec3]) -> DVec3 {
-    let total: f64 = pts.windows(2).map(|w| (w[1] - w[0]).length()).sum();
-    let mut left = total * 0.5;
-    for w in pts.windows(2) {
-        let len = (w[1] - w[0]).length();
-        if left <= len && len > 0.0 {
-            return w[0] + (w[1] - w[0]) * (left / len);
-        }
-        left -= len;
-    }
-    pts.last().copied().unwrap_or(DVec3::ZERO)
-}
-
-fn polyline_distance(pts: &[DVec3], p: DVec3) -> f64 {
-    pts.windows(2)
-        .map(|w| {
-            let d = w[1] - w[0];
-            let len2 = d.length_squared();
-            let t = if len2 < 1e-18 { 0.0 } else { ((p - w[0]).dot(d) / len2).clamp(0.0, 1.0) };
-            (w[0] + d * t - p).length()
-        })
-        .fold(f64::INFINITY, f64::min)
-}
-
-/// Направление ребра (от начала к концу); у замкнутых и кривых рёбер без определённого направления — ноль.
-fn polyline_dir(pts: &[DVec3]) -> DVec3 {
-    match (pts.first(), pts.last()) {
-        (Some(a), Some(b)) => (*b - *a).try_normalize().unwrap_or(DVec3::ZERO),
-        _ => DVec3::ZERO,
-    }
-}
-
 /// Находит рёбра тела по запомненным серединам. Сначала точное совпадение (точка лежит на ребре);
 /// если геометрия сдвинулась (изменили размер), ребро ищется среди рёбер того же направления
 /// (`dirs`, если они известны) по ближайшей середине, но только когда ответ однозначен.
@@ -2409,8 +927,14 @@ fn find_edges(body: &Shape, refs: &[DVec3], dirs: &[DVec3]) -> Result<Vec<(Edge,
     if refs.is_empty() {
         return Err("не выбрано ни одного ребра".into());
     }
-    let mut edges: Vec<Option<(Edge, Vec<DVec3>)>> =
-        body.edges().map(|e| { let pts = e.approximation_segments().collect(); Some((e, pts)) }).collect();
+    let mut edges: Vec<Option<(Edge, Vec<DVec3>)>> = body
+        .unique_edges()
+        .into_iter()
+        .map(|e| {
+            let pts = e.approximation_segments().collect();
+            Some((e, pts))
+        })
+        .collect();
     let mut found: Vec<Option<(Edge, DVec3, DVec3)>> = refs.iter().map(|_| None).collect();
     let take = |edges: &mut Vec<Option<(Edge, Vec<DVec3>)>>, i: usize| {
         let (edge, pts) = edges[i].take().unwrap();
@@ -2447,7 +971,6 @@ fn find_edges(body: &Shape, refs: &[DVec3], dirs: &[DVec3]) -> Result<Vec<(Edge,
         dists.sort_by(|a, b| a.1.total_cmp(&b.1));
         // Без известного направления ответ принимаем только при явном преимуществе.
         let ratio = if want.is_some() { 0.9 } else { 0.6 };
-        // Одно ребро в теле встречается дважды (по разу у каждой из соседних граней) — дубликаты не в счёт.
         let Some(&(i, best)) = dists.first() else {
             return Err("ребро не найдено — геометрия изменилась, выберите рёбра заново".into());
         };
@@ -2460,208 +983,52 @@ fn find_edges(body: &Shape, refs: &[DVec3], dirs: &[DVec3]) -> Result<Vec<(Edge,
     Ok(found.into_iter().flatten().collect())
 }
 
-pub struct EdgeInfo {
-    pub points: Vec<DVec3>,
-    /// Точка на середине ребра — по ней ребро запоминается в операциях.
-    pub mid: DVec3,
-}
-
-#[derive(Clone)]
-pub struct FaceInfo {
-    pub planar: bool,
-    pub origin: DVec3,
-    pub normal: DVec3,
-    /// Середины рёбер, ограничивающих грань (швы самой грани не в счёт), — для скругления по граням.
-    pub edges: Vec<DVec3>,
-}
-
-/// Треугольная сетка тела для отображения и выбора граней.
-#[derive(Default)]
-pub struct RenderMesh {
-    /// На вершину: позиция (3), нормаль (3), номер грани (1).
-    pub vertices: Vec<f32>,
-    pub indices: Vec<u32>,
-    /// Отрезки рёбер: по две точки (x, y, z) на отрезок.
-    pub edge_lines: Vec<f32>,
-    pub faces: Vec<FaceInfo>,
-    pub edges: Vec<EdgeInfo>,
-    pub bounds: Option<(DVec3, DVec3)>,
-}
-
-impl RenderMesh {
-    pub fn from_shape(shape: &Shape) -> RenderMesh {
-        let mut out = RenderMesh::default();
-        // Сначала сетка всего тела — общие рёбра граней получают одинаковое разбиение.
-        let _ = shape.mesh_with_tolerance(MESH_TOLERANCE);
-
-        let mut min = DVec3::splat(f64::INFINITY);
-        let mut max = DVec3::splat(f64::NEG_INFINITY);
-
-        for face in shape.faces() {
-            let Ok(mesh) = Shape::from(&face).mesh_with_tolerance(MESH_TOLERANCE) else {
-                continue;
-            };
-            if mesh.indices.is_empty() {
-                continue;
-            }
-            let face_id = out.faces.len();
-            let base = (out.vertices.len() / 7) as u32;
-            let tri_normal = |t: &[usize]| {
-                let (a, b, c) = (mesh.vertices[t[0]], mesh.vertices[t[1]], mesh.vertices[t[2]]);
-                (b - a).cross(c - a)
-            };
-
-            let mut normals = mesh.normals.clone();
-            if normals.len() != mesh.vertices.len() {
-                // Нормали от ядра не получены — считаем по треугольникам.
-                normals = vec![DVec3::ZERO; mesh.vertices.len()];
-                for t in mesh.indices.chunks_exact(3) {
-                    let n = tri_normal(t);
-                    for &i in t {
-                        normals[i] += n;
-                    }
-                }
-            } else if let Some(t) =
-                mesh.indices.chunks_exact(3).find(|t| tri_normal(t).length_squared() > 1e-18)
-            {
-                // Нормали ядра не учитывают ориентацию грани — сверяем с обходом треугольника.
-                if normals[t[0]].dot(tri_normal(t)) < 0.0 {
-                    normals.iter_mut().for_each(|n| *n = -*n);
-                }
-            }
-            let normals: Vec<DVec3> = normals.iter().map(|n| n.normalize_or_zero()).collect();
-
-            let first = normals[0];
-            let planar = normals.iter().all(|n| n.dot(first) > 1.0 - 1e-6);
-            let mut edges: Vec<DVec3> = Vec::new();
-            let mut seams = Vec::new();
-            for edge in Shape::from(&face).edges() {
-                let pts: Vec<DVec3> = edge.approximation_segments().collect();
-                let length: f64 = pts.windows(2).map(|w| (w[1] - w[0]).length()).sum();
-                if length < 1e-6 {
-                    continue;
-                }
-                let mid = polyline_mid(&pts);
-                // Шов (например, у цилиндра) встречается в контуре грани дважды.
-                match edges.iter().position(|e| (*e - mid).length() < 1e-6) {
-                    Some(_) => seams.push(mid),
-                    None => edges.push(mid),
-                }
-            }
-            edges.retain(|e| !seams.iter().any(|s| (*s - *e).length() < 1e-6));
-            out.faces.push(FaceInfo { planar, origin: face.center_of_mass(), normal: first, edges });
-
-            for (p, n) in mesh.vertices.iter().zip(&normals) {
-                min = min.min(*p);
-                max = max.max(*p);
-                out.vertices.extend([p.x as f32, p.y as f32, p.z as f32]);
-                out.vertices.extend([n.x as f32, n.y as f32, n.z as f32]);
-                out.vertices.push(face_id as f32);
-            }
-            out.indices.extend(mesh.indices.iter().map(|&i| base + i as u32));
-        }
-
-        // Обход тела выдаёт каждое ребро по разу на каждую прилегающую грань — убираем повторы.
-        let mut seen = std::collections::HashSet::new();
-        for edge in shape.edges() {
-            let pts: Vec<DVec3> = edge.approximation_segments().collect();
-            if pts.len() < 2 {
-                continue;
-            }
-            let mid = polyline_mid(&pts);
-            let key = |p: DVec3| [(p.x * 1e3).round() as i64, (p.y * 1e3).round() as i64, (p.z * 1e3).round() as i64];
-            let (a, b) = (key(pts[0]), key(pts[pts.len() - 1]));
-            if !seen.insert((key(mid), a.min(b), a.max(b))) {
-                continue;
-            }
-            out.edges.push(EdgeInfo { points: pts.clone(), mid });
-            for w in pts.windows(2) {
-                for p in w {
-                    out.edge_lines.extend([p.x as f32, p.y as f32, p.z as f32]);
-                }
-            }
-        }
-
-        if min.x.is_finite() {
-            out.bounds = Some((min, max));
-        }
-        out
-    }
-
-    /// Ребро, проходящее через точку (так рёбра запоминаются в скруглениях и фасках).
-    pub fn edge_at(&self, point: DVec3) -> Option<usize> {
-        self.edges.iter().position(|e| polyline_distance(&e.points, point) < 0.01)
-    }
-
-    /// Число рёбер сетки, к которым примыкает нечётное число треугольников, — признак разрыва
-    /// поверхности. (Чётное число больше двух даёт безвредный шов грани, касающейся самой себя.)
-    #[cfg(test)]
-    pub fn torn_edges(&self) -> usize {
-        let key = |v: u32| {
-            let p = self.position(v);
-            [(p.x * 1e3).round() as i64, (p.y * 1e3).round() as i64, (p.z * 1e3).round() as i64]
-        };
-        let mut count = std::collections::HashMap::new();
-        for t in self.indices.chunks_exact(3) {
-            for k in 0..3 {
-                let (a, b) = (key(t[k]), key(t[(k + 1) % 3]));
-                if a != b {
-                    *count.entry((a.min(b), a.max(b))).or_insert(0usize) += 1;
-                }
-            }
-        }
-        count.values().filter(|&&c| c % 2 == 1).count()
-    }
-
-    fn position(&self, vertex: u32) -> DVec3 {
-        let i = vertex as usize * 7;
-        DVec3::new(self.vertices[i] as f64, self.vertices[i + 1] as f64, self.vertices[i + 2] as f64)
-    }
-
-    /// Ближайшая грань, которую пересекает луч.
-    #[cfg(test)]
-    pub fn pick(&self, origin: DVec3, dir: DVec3) -> Option<usize> {
-        self.pick_hit(origin, dir).map(|(face, _)| face)
-    }
-
-    /// Ближайшая грань под лучом и расстояние до неё вдоль луча.
-    pub fn pick_hit(&self, origin: DVec3, dir: DVec3) -> Option<(usize, f64)> {
-        let mut best: Option<(f64, usize)> = None;
-        for tri in self.indices.chunks_exact(3) {
-            let (a, b, c) = (self.position(tri[0]), self.position(tri[1]), self.position(tri[2]));
-            let (e1, e2) = (b - a, c - a);
-            let p = dir.cross(e2);
-            let det = e1.dot(p);
-            if det.abs() < 1e-12 {
-                continue;
-            }
-            let s = origin - a;
-            let u = s.dot(p) / det;
-            if !(0.0..=1.0).contains(&u) {
-                continue;
-            }
-            let q = s.cross(e1);
-            let v = dir.dot(q) / det;
-            if v < 0.0 || u + v > 1.0 {
-                continue;
-            }
-            let t = e2.dot(q) / det;
-            // Только впереди начала луча: позади лежащее не «закрывает» точку.
-            if t <= 0.0 {
-                continue;
-            }
-            if best.map_or(true, |(bt, _)| t < bt) {
-                let face = self.vertices[tri[0] as usize * 7 + 6] as usize;
-                best = Some((t, face));
-            }
-        }
-        best.map(|(t, face)| (face, t))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sketch::{arc_center, arc_mid, arc_radius};
+    use glam::DVec2;
+
+    #[derive(Default)]
+    struct TestPart {
+        part: Part,
+        cad: CadEngine,
+    }
+
+    impl std::ops::Deref for TestPart {
+        type Target = Part;
+        fn deref(&self) -> &Part {
+            &self.part
+        }
+    }
+
+    impl std::ops::DerefMut for TestPart {
+        fn deref_mut(&mut self) -> &mut Part {
+            &mut self.part
+        }
+    }
+
+    impl From<Part> for TestPart {
+        fn from(part: Part) -> Self {
+            Self { part, cad: CadEngine::default() }
+        }
+    }
+
+    impl TestPart {
+        fn rebuild(&mut self, stop: Option<u64>) -> Option<Rc<Shape>> {
+            self.cad.rebuild(&mut self.part, stop)
+        }
+        fn rebuild_step(&mut self, stop: Option<u64>, budget: usize) -> (Option<Rc<Shape>>, Option<usize>) {
+            self.cad.rebuild_step(&mut self.part, stop, budget)
+        }
+        fn mesh(&mut self, stop: Option<u64>) -> Arc<RenderMesh> {
+            self.cad.mesh(&self.part, stop)
+        }
+        fn refresh_ext(&mut self, id: u64) {
+            let mesh = self.mesh(Some(id));
+            self.part.refresh_ext(id, &mesh);
+        }
+    }
 
     /// Ядро не рассчитано на одновременную работу из нескольких потоков — тесты с ним идут по очереди.
     fn kernel() -> std::sync::MutexGuard<'static, ()> {
@@ -2676,7 +1043,7 @@ mod tests {
     #[test]
     fn boss_then_cut() {
         let _kernel = kernel();
-        let mut part = Part::default();
+        let mut part = TestPart::default();
         let base = part.add(
             "Эскиз",
             FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 40.0, 30.0)])),
@@ -2715,7 +1082,7 @@ mod tests {
     #[test]
     fn nested_contour_is_a_hole() {
         let _kernel = kernel();
-        let mut part = Part::default();
+        let mut part = TestPart::default();
         let shapes = vec![rect(0.0, 0.0, 20.0, 20.0), SketchShape::Circle { cx: 10.0, cy: 10.0, r: 4.0 }];
         let s = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::FRONT, shapes)));
         part.add("Бобышка", FeatureKind::Boss { sketch: s, depth: 5.0, flip: false });
@@ -2726,7 +1093,7 @@ mod tests {
     #[test]
     fn errors_are_reported_not_fatal() {
         let _kernel = kernel();
-        let mut part = Part::default();
+        let mut part = TestPart::default();
         let s = part.add(
             "Эскиз",
             FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 5.0, 5.0)])),
@@ -2738,13 +1105,16 @@ mod tests {
 
     fn path(points: &[(f64, f64, f64)], closed: bool) -> SketchShape {
         SketchShape::Path {
-            points: points.iter().map(|&(x, y, bulge)| PathPoint { x, y, bulge, construction: false }).collect(),
+            points: points
+                .iter()
+                .map(|&(x, y, bulge)| PathPoint { id: 0, x, y, bulge, construction: false })
+                .collect(),
             closed,
         }
     }
 
-    fn extruded(shape: SketchShape, depth: f64) -> (Part, Option<Rc<Shape>>) {
-        let mut part = Part::default();
+    fn extruded(shape: SketchShape, depth: f64) -> (TestPart, Option<Rc<Shape>>) {
+        let mut part = TestPart::default();
         let s = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![shape])));
         part.add("Бобышка", FeatureKind::Boss { sketch: s, depth, flip: false });
         let body = part.rebuild(None);
@@ -2949,7 +1319,7 @@ mod tests {
         assert_eq!(mesh.faces.len(), 7);
         // Повторный пересчёт и «откат» перед эскизом берут готовые тела и сетки.
         assert!(Rc::ptr_eq(&full, &part.rebuild(None).unwrap()));
-        assert!(Rc::ptr_eq(&mesh, &part.mesh(None)));
+        assert!(Arc::ptr_eq(&mesh, &part.mesh(None)));
         assert!(Rc::ptr_eq(&first, &part.rebuild(Some(hole)).unwrap()));
         assert_eq!(part.mesh(Some(hole)).faces.len(), 6);
         // Размер в эскизе тело не меняет; новая геометрия эскиза пересчитывает только вырез.
@@ -2961,7 +1331,7 @@ mod tests {
         assert_eq!(part.mesh(None).faces.len(), 10);
         assert!(Rc::ptr_eq(&first, &part.rebuild(Some(hole)).unwrap()));
         // Пошаговое построение: по одному новому элементу за вызов, готовые берутся из кэша.
-        let mut fresh: Part = serde_json::from_str(&serde_json::to_string(&part).unwrap()).unwrap();
+        let mut fresh: TestPart = serde_json::from_str::<Part>(&serde_json::to_string(&*part).unwrap()).unwrap().into();
         let (body, pending) = fresh.rebuild_step(None, 1);
         assert_eq!((fresh.mesh(None).faces.len(), pending), (6, Some(3)));
         assert!(body.is_some());
@@ -3058,7 +1428,7 @@ mod tests {
             assert_eq!(c[..3], if v[6] as usize == top { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] });
         }
         // Цвета сохраняются в файле; сброс возвращает грани цвет детали.
-        let mut saved: Part = serde_json::from_str(&serde_json::to_string(&part).unwrap()).unwrap();
+        let mut saved: Part = serde_json::from_str(&serde_json::to_string(&part.part).unwrap()).unwrap();
         assert_eq!((saved.color, saved.face_colors[0].color), (Some([255, 0, 0]), Some([0, 255, 0])));
         saved.set_face_color(mesh.faces[top].origin, mesh.faces[top].normal, None);
         assert!(saved.vertex_colors(&mesh, &[]).chunks_exact(4).all(|c| c[..3] == [1.0, 0.0, 0.0]));
@@ -3083,7 +1453,7 @@ mod tests {
         part.set_face_color(mesh.faces[top].origin, mesh.faces[top].normal, Some([0, 255, 0]));
         assert_eq!(part.face_colors[0].material, Some(Material::Metal));
         // Файл хранит материалы.
-        let saved: Part = serde_json::from_str(&serde_json::to_string(&part).unwrap()).unwrap();
+        let saved: Part = serde_json::from_str(&serde_json::to_string(&part.part).unwrap()).unwrap();
         assert_eq!(saved.face_colors[0].material, Some(Material::Metal));
         // Материал всей детали заменяет материалы граней, а их цвета остаются.
         part.paint_part_material(Material::Glass);
@@ -3158,10 +1528,10 @@ mod tests {
             rect(60.0, 0.0, 20.0, 20.0),
             SketchShape::Circle { cx: 20.0, cy: 15.0, r: 5.0 },
         ];
-        let mut part = Part::default();
+        let mut part = TestPart::default();
         let sk = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, shapes)));
         let boss = part.add("Бобышка", FeatureKind::Boss { sketch: sk, depth: 10.0, flip: false });
-        let volume = |part: &mut Part| {
+        let volume = |part: &mut TestPart| {
             let body = part.rebuild(None).expect("тело");
             let mesh = RenderMesh::from_shape(&body);
             let (lo, hi) = mesh.bounds.unwrap();
@@ -3229,7 +1599,7 @@ mod tests {
     fn dimension_to_body_edge_follows_body() {
         let _kernel = kernel();
         // Брусок 40×30×20 и эскиз на его правой грани (x = 40): оси эскиза — Y и Z мира.
-        let mut part = Part::default();
+        let mut part = TestPart::default();
         let base = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 40.0, 30.0)])));
         part.add("Бобышка", FeatureKind::Boss { sketch: base, depth: 20.0, flip: false });
         let face = Plane { origin: DVec3::new(40.0, 0.0, 0.0), x: DVec3::Y, y: DVec3::Z };
@@ -3253,8 +1623,8 @@ mod tests {
         sk.set_dim(&stored, 8.0).unwrap();
         assert!((sk.shapes[0].points()[0].y - 12.0).abs() < 1e-6, "{:?}", sk.shapes[0].points());
         // Ссылка переживает сохранение в файл.
-        let json = serde_json::to_string(&part).unwrap();
-        let mut part: Part = serde_json::from_str(&json).unwrap();
+        let json = serde_json::to_string(&*part).unwrap();
+        let mut part: TestPart = serde_json::from_str::<Part>(&json).unwrap().into();
         // Брусок стал выше: ребро нашлось на новом месте, размер показывает новое расстояние.
         if let FeatureKind::Boss { depth, .. } = &mut part.features[1].kind {
             *depth = 25.0;
@@ -3268,7 +1638,7 @@ mod tests {
     #[test]
     fn dimension_to_previous_sketch() {
         let _kernel = kernel();
-        let mut part = Part::default();
+        let mut part = TestPart::default();
         let first = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 40.0, 30.0)])));
         let second = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(50.0, 5.0, 10.0, 10.0)])));
         part.refresh_ext(second);
@@ -3357,7 +1727,7 @@ mod tests {
     fn time_file() {
         let _kernel = kernel();
         let path = std::env::var("MS3D_FILE").unwrap_or_else(|_| "samples/КрышкаRP2040.ms3d".into());
-        let mut part: Part = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut part: TestPart = serde_json::from_str::<Part>(&std::fs::read_to_string(path).unwrap()).unwrap().into();
         let total = std::time::Instant::now();
         let mut last = total.elapsed();
         loop {
@@ -3497,7 +1867,7 @@ mod tests {
         s.set_dim_place(Dim::Size(DimRef::Circle(0)), DVec2::ONE);
         s.prune_dim_places();
         let saved: Sketch = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(saved.dim_places, [(Dim::Size(DimRef::Circle(1)), DVec2::new(3.0, 4.0))]);
+        assert_eq!(saved.dim_place(&Dim::Size(DimRef::Circle(1))), Some(DVec2::new(3.0, 4.0)));
         assert!(SketchShape::Circle { cx: 0.0, cy: 0.0, r: 1.0 }.round_corners(None, 1.0, false).is_err());
     }
 
@@ -3628,7 +1998,7 @@ mod tests {
         let _kernel = kernel();
         // Скругление цепочки рёбер через паз: при исходном порядке рёбер ядро выворачивает две грани.
         let json = std::fs::read_to_string("samples/деталь-пример.ms3d").unwrap();
-        let mut part: Part = serde_json::from_str(&json).unwrap();
+        let mut part: TestPart = serde_json::from_str::<Part>(&json).unwrap().into();
         let body = part.rebuild(None).expect("тело примера");
         assert!(body.faces().all(|f| f.surface_area() > 0.0));
         // Рёбра «Скругления9» после правок размеров сдвинулись — теперь они находятся заново, и всё строится.
@@ -3639,8 +2009,8 @@ mod tests {
 
     /// Брусок с пазом из трёх дуг, стыкующихся под углом (как в `samples/деталь2.ms3d`),
     /// и середины этих дуг на торце.
-    fn block_with_round_groove() -> (Part, Vec<DVec3>) {
-        let mut part = Part::default();
+    fn block_with_round_groove() -> (TestPart, Vec<DVec3>) {
+        let mut part = TestPart::default();
         let base = part.add(
             "Эскиз",
             FeatureKind::Sketch(Sketch::new(Plane::FRONT, vec![rect(-1.0, 0.0, 36.0, 36.0)])),
@@ -3716,15 +2086,466 @@ mod tests {
         part.rebuild(None);
         assert!(part.feature(ghost).unwrap().error.as_deref().unwrap().contains("не найдено"));
     }
-}
 
-trait SignumOr {
-    fn signum_or(self, zero: f64) -> f64;
-}
+    #[test]
+    fn sketch_on_face_follows_boss_depth() {
+        let _kernel = kernel();
+        let mut part = TestPart::default();
+        let sk1 = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 40.0, 30.0)])));
+        let boss1 = part.add("Бобышка-Вытянуть", FeatureKind::Boss { sketch: sk1, depth: 10.0, flip: false });
+        let body1 = part.rebuild(None).unwrap();
+        let top_face = RenderMesh::from_shape(&body1)
+            .faces
+            .into_iter()
+            .find(|f| f.planar && f.normal.z > 0.99)
+            .unwrap();
+        let mut sk2_data = Sketch::with_support(
+            Plane::from_normal(top_face.origin, top_face.normal),
+            Some(SketchSupport::Face { point: top_face.origin, normal: top_face.normal }),
+        );
+        sk2_data.shapes.push(SketchShape::Circle { cx: 0.0, cy: 0.0, r: 5.0 });
+        let sk2 = part.add("Эскиз", FeatureKind::Sketch(sk2_data));
+        part.add("Бобышка-Вытянуть", FeatureKind::Boss { sketch: sk2, depth: 5.0, flip: false });
+        let body2 = part.rebuild(None).unwrap();
+        let hi2 = RenderMesh::from_shape(&body2).bounds.unwrap().1;
+        assert!((hi2.z - 15.0).abs() < 1e-4, "{hi2:?}");
 
-impl SignumOr for f64 {
-    /// Знак числа; для нуля — `zero`.
-    fn signum_or(self, zero: f64) -> f64 {
-        if self.abs() < 1e-12 { zero } else { self.signum() }
+        // Меняем глубину первой бобышки с 10 на 20 — второй эскиз и бобышка сдвигаются на 20..25 мм.
+        if let FeatureKind::Boss { depth, .. } = &mut part.feature_mut(boss1).unwrap().kind {
+            *depth = 20.0;
+        }
+        let body3 = part.rebuild(None).unwrap();
+        let hi3 = RenderMesh::from_shape(&body3).bounds.unwrap().1;
+        assert!((hi3.z - 25.0).abs() < 1e-4, "{hi3:?}");
+    }
+
+    #[test]
+    fn persistent_relations_and_relative_dim_place() {
+        let mut s = Sketch::new(
+            Plane::TOP,
+            vec![rect(0.0, 0.0, 20.0, 10.0), SketchShape::Circle { cx: 30.0, cy: 5.0, r: 2.0 }],
+        );
+        let d = Dim::Size(DimRef::Circle(1));
+        s.store_dim(d);
+        s.set_dim_place(d, DVec2::new(35.0, 8.0));
+        // Привязываем центр окружности к углу прямоугольника по горизонтали.
+        s.align(Pick::Ref(DimRef::Point(0, 2)), Pick::Ref(DimRef::Point(1, 0)), Relation::Horizontal)
+            .unwrap();
+        // Меняем высоту прямоугольника с 10 на 25 — окружность должна подняться на Y = 25,
+        // а подпись её диаметра сместиться вслед за центром (35, 28).
+        s.set_dim(&Dim::Size(DimRef::Segment(0, 1)), 25.0).unwrap();
+        assert!((s.shapes[1].points()[0].y - 25.0).abs() < 1e-6);
+        let place = s.dim_place(&d).unwrap();
+        assert!((place - DVec2::new(35.0, 28.0)).length() < 1e-6, "{place:?}");
+    }
+
+    #[test]
+    fn bvh_pick_matches_faces() {
+        let _kernel = kernel();
+        let (mut part, _) = extruded(rect(0.0, 0.0, 40.0, 30.0), 12.0);
+        let sk2 = part.add(
+            "Эскиз",
+            FeatureKind::Sketch(Sketch::new(
+                Plane::from_normal(DVec3::new(0.0, 0.0, 12.0), DVec3::Z),
+                vec![SketchShape::Circle { cx: 20.0, cy: 15.0, r: 6.0 }],
+            )),
+        );
+        part.add("Вырез-Вытянуть", FeatureKind::Cut { sketch: sk2, depth: 12.0, through_all: true, flip: false });
+        let body = part.rebuild(None).unwrap();
+        let mesh = RenderMesh::from_shape(&body);
+        assert!(mesh.pick_hit(DVec3::new(20.0, 15.0, 50.0), -DVec3::Z).is_none());
+        let hit = mesh.pick_hit(DVec3::new(5.0, 5.0, 50.0), -DVec3::Z).unwrap();
+        assert!((hit.1 - 38.0).abs() < 1e-3, "{hit:?}");
+    }
+
+    #[test]
+    fn locked_vertices_and_dimension_targets_hold_on_drag() {
+        // Отрезок привязан к началу координат и имеет размер 20 мм; попытка утащить обе точки решается с сохранением длины и замка.
+        let mut s = Sketch::new(Plane::TOP, vec![path(&[(0.0, 0.0, 0.0), (20.0, 0.0, 0.0)], false)]);
+        s.set_lock(DimRef::Point(0, 0), true);
+        let d = Dim::Distance(DimRef::Point(0, 0), DimRef::Point(0, 1), DimMode::Aligned);
+        s.store_dim(d);
+        s.set_dim(&d, 20.0).unwrap();
+
+        // Пытаемся сдвинуть заблокированную точку и свободную точку на (30, 40).
+        if let SketchShape::Path { points, .. } = &mut s.shapes[0] {
+            (points[0].x, points[0].y) = (5.0, 5.0);
+            (points[1].x, points[1].y) = (30.0, 40.0);
+        }
+        // Точка 0 под замком не сдвигается (в данном тесте проверяем, что привязка к Origin тоже держит).
+        let mut s2 = Sketch::new(Plane::TOP, vec![path(&[(0.0, 0.0, 0.0), (20.0, 0.0, 0.0)], false)]);
+        s2.align(Pick::Ref(DimRef::Origin), Pick::Ref(DimRef::Point(0, 0)), Relation::Coincident).unwrap();
+        let d2 = Dim::Distance(DimRef::Point(0, 0), DimRef::Point(0, 1), DimMode::Aligned);
+        s2.store_dim(d2);
+        // Имитация перетаскивания вершины 1 в (30, 40): длина 20 мм и начало в (0, 0) должны сохраниться!
+        if let SketchShape::Path { points, .. } = &mut s2.shapes[0] {
+            (points[1].x, points[1].y) = (30.0, 40.0);
+        }
+        s2.solve_relations(&[(0, 1)]);
+        let p0 = s2.shapes[0].points()[0];
+        let p1 = s2.shapes[0].points()[1];
+        assert!(p0.length() < 1e-6, "вершина в начале координат не оторвалась: {p0:?}");
+        assert!(((p1 - p0).length() - 20.0).abs() < 1e-4, "размер 20 мм удержан: len={}", (p1 - p0).length());
+
+        // Замок на точке 0 удерживает привязанную к ней точку 1 другой фигуры при её таскании.
+        let mut s3 = Sketch::new(
+            Plane::TOP,
+            vec![
+                path(&[(10.0, 10.0, 0.0), (30.0, 10.0, 0.0)], false),
+                path(&[(10.0, 10.0, 0.0), (10.0, 25.0, 0.0)], false),
+            ],
+        );
+        s3.set_lock(DimRef::Point(0, 0), true);
+        s3.align(Pick::Ref(DimRef::Point(0, 0)), Pick::Ref(DimRef::Point(1, 0)), Relation::Coincident).unwrap();
+        if let SketchShape::Path { points, .. } = &mut s3.shapes[1] {
+            (points[0].x, points[0].y) = (22.0, 18.0);
+        }
+        s3.solve_relations(&[(1, 0)]);
+        assert!((s3.shapes[0].points()[0] - DVec2::new(10.0, 10.0)).length() < 1e-6);
+        assert!((s3.shapes[1].points()[0] - DVec2::new(10.0, 10.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn extrude_selected_intersection_region_and_arc_center() {
+        let _kernel = kernel();
+        // Два пересекающихся прямоугольника [0..20, 0..10] и [10..30, 0..10]; выбираем только общую часть [10..20, 0..10].
+        let mut part = TestPart::default();
+        let sk_id = part.add(
+            "Эскиз",
+            FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 20.0, 10.0), rect(10.0, 0.0, 20.0, 10.0)])),
+        );
+        let boss_id = part.add("Бобышка", FeatureKind::Boss { sketch: sk_id, depth: 5.0, flip: false });
+        // Выбираем только общую область пересечения (15, 5) — аналогично выбору на чертеже перед выдавливанием.
+        part.sketch_mut(sk_id).unwrap().set_region_anchors(boss_id, vec![DVec2::new(15.0, 5.0)]);
+        let body = part.rebuild(None).unwrap();
+        let mesh = RenderMesh::from_shape(&body);
+        let (lo, hi) = mesh.bounds.unwrap();
+        assert!((lo.x - 10.0).abs() < 1e-3 && (hi.x - 20.0).abs() < 1e-3, "вытянута только область пересечения: {lo:?}..{hi:?}");
+        assert!((hi.z - 5.0).abs() < 1e-3);
+
+        // Переключение: сбрасываем и выключаем среднюю область, оставляя две крайних [0..10] и [20..30].
+        part.sketch_mut(sk_id).unwrap().reset_regions(boss_id);
+        assert!(part.sketch_mut(sk_id).unwrap().toggle_region_anchor(boss_id, DVec2::new(15.0, 5.0)));
+        let body2 = part.rebuild(None).unwrap();
+        let mesh2 = RenderMesh::from_shape(&body2);
+        assert!(mesh2.pick_hit(DVec3::new(15.0, 5.0, 50.0), -DVec3::Z).is_none(), "в середине должно быть пусто");
+        assert!(mesh2.pick_hit(DVec3::new(5.0, 5.0, 50.0), -DVec3::Z).is_some());
+        assert!(mesh2.pick_hit(DVec3::new(25.0, 5.0, 50.0), -DVec3::Z).is_some());
+
+        // Дуга по центру, радиусу и углам 0..270° + два отрезка замыкают сектор 3/4 круга.
+        let arc = SketchShape::arc_from_center(DVec2::ZERO, 10.0, 0.0, 270.0, true).unwrap();
+        let arc_pts = arc.points();
+        assert!((arc_pts[0] - DVec2::new(10.0, 0.0)).length() < 1e-6);
+        assert!((arc_pts[1] - DVec2::new(0.0, -10.0)).length() < 1e-6);
+    }
+
+    #[test]
+    fn datum_plane_by_three_points_and_point_line() {
+        let _kernel = kernel();
+        let mut part = TestPart::default();
+        let dp = DatumPlane::from_def(PlaneDef::ThreePoints([
+            DVec3::new(0.0, 0.0, 10.0),
+            DVec3::new(10.0, 0.0, 10.0),
+            DVec3::new(0.0, 10.0, 20.0),
+        ]))
+        .unwrap();
+        let plane_id = part.add("Плоскость1", FeatureKind::Plane(dp.clone()));
+        let mut sk = Sketch::with_support(dp.plane, Some(SketchSupport::DatumPlane(plane_id)));
+        sk.shapes.push(rect(0.0, 0.0, 10.0, 10.0));
+        let sk_id = part.add("Эскиз", FeatureKind::Sketch(sk));
+        part.add("Бобышка", FeatureKind::Boss { sketch: sk_id, depth: 4.0, flip: false });
+        let body = part.rebuild(None).unwrap();
+        let (lo, hi) = RenderMesh::from_shape(&body).bounds.unwrap();
+        // Наклонная плоскость под 45°: высота верхней вершины = 10 + (10 + 4) / sqrt(2) ≈ 19.8995.
+        assert!(hi.z > 19.8 && lo.z >= 9.9, "{lo:?}..{hi:?}");
+
+        // Проверка плоскости по точке и прямой линии.
+        let dp2 = DatumPlane::from_def(PlaneDef::PointAndLine {
+            point: DVec3::new(0.0, 0.0, 5.0),
+            line_a: DVec3::ZERO,
+            line_b: DVec3::new(10.0, 0.0, 0.0),
+        })
+        .unwrap();
+        assert!((dp2.plane.normal().abs() - DVec3::Y).length() < 1e-6);
+        assert!(DatumPlane::from_def(PlaneDef::PointAndLine {
+            point: DVec3::new(5.0, 0.0, 0.0),
+            line_a: DVec3::ZERO,
+            line_b: DVec3::new(10.0, 0.0, 0.0),
+        })
+        .is_err());
+
+        assert!(dp.visible);
+        if let FeatureKind::Plane(p) = &mut part.part.feature_mut(plane_id).unwrap().kind {
+            p.visible = false;
+        }
+        assert!(!part.part.datum_plane(plane_id).unwrap().visible);
+    }
+
+    #[test]
+    fn equal_and_tangent_relations() {
+        let mut sk = Sketch::new(Plane::TOP, vec![]);
+        sk.shapes.push(SketchShape::Path {
+            points: vec![PathPoint::new(DVec2::ZERO), PathPoint::new(DVec2::new(10.0, 0.0))],
+            closed: false,
+        });
+        sk.shapes.push(SketchShape::Path {
+            points: vec![PathPoint::new(DVec2::new(0.0, 15.0)), PathPoint::new(DVec2::new(24.0, 15.0))],
+            closed: false,
+        });
+        let a = DimRef::Segment(0, 0);
+        let b = DimRef::Segment(1, 0);
+        assert!(sk.all_relations(a, b).contains(&Relation::Equal));
+        sk.apply_relation(a, b, Relation::Equal).unwrap();
+        let len_a = sk.dim_value(&Dim::Size(a)).unwrap();
+        let len_b = sk.dim_value(&Dim::Size(b)).unwrap();
+        assert!((len_a - len_b).abs() < 1e-4, "ожидались равные длины: {len_a} vs {len_b}");
+
+        // Равенство двух окружностей и сохранение при изменении диаметра одной из них.
+        sk.shapes.push(SketchShape::Circle { cx: 0.0, cy: 0.0, r: 10.0 });
+        sk.shapes.push(SketchShape::Circle { cx: 40.0, cy: 0.0, r: 20.0 });
+        let c1 = DimRef::Circle(2);
+        let c2 = DimRef::Circle(3);
+        assert!(sk.all_relations(c1, c2).contains(&Relation::Equal));
+        sk.apply_relation(c1, c2, Relation::Equal).unwrap();
+        let r1 = match sk.shapes[2] { SketchShape::Circle { r, .. } => r, _ => unreachable!() };
+        let r2 = match sk.shapes[3] { SketchShape::Circle { r, .. } => r, _ => unreachable!() };
+        assert!((r1 - r2).abs() < 1e-4, "ожидались равные радиусы: {r1} vs {r2}");
+        sk.set_dim(&Dim::Size(c1), 30.0).unwrap();
+        let r2_after = match sk.shapes[3] { SketchShape::Circle { r, .. } => r, _ => unreachable!() };
+        assert!((r2_after - 15.0).abs() < 1e-3, "вторая окружность должна подстроиться к r=15: {r2_after}");
+
+        // Касательность окружности и отрезка.
+        sk.set_lock(DimRef::Circle(2), true);
+        assert!(sk.all_relations(a, c1).contains(&Relation::Tangent));
+        sk.apply_relation(a, c1, Relation::Tangent).unwrap();
+        let seg = sk.shapes[0].segment(0).unwrap();
+        let dir = (seg.1 - seg.0).normalize();
+        let perp_dist = (DVec2::ZERO - seg.0).perp_dot(dir).abs();
+        assert!((perp_dist - 15.0).abs() < 1e-3, "ожидалась касательность на расстоянии r=15: {perp_dist}");
+    }
+
+    #[test]
+    fn driven_and_conflicting_dimensions() {
+        let mut sk = Sketch::new(Plane::TOP, vec![]);
+        sk.shapes.push(SketchShape::Path {
+            points: vec![PathPoint::new(DVec2::ZERO), PathPoint::new(DVec2::new(10.0, 0.0))],
+            closed: false,
+        });
+        sk.set_lock(DimRef::Point(0, 0), true);
+        let dim = Dim::Size(DimRef::Segment(0, 0));
+        sk.store_dim(dim);
+        sk.set_dim(&dim, 10.0).unwrap();
+
+        // Обычный размер удерживает длину при попытке растянуть свободную вершину.
+        if let SketchShape::Path { points, .. } = &mut sk.shapes[0] {
+            points[1].x = 25.0;
+        }
+        sk.solve_relations(&[(0, 1)]);
+        // Так как конец был передан в pinned, проверим удержание через перемещение без закрепления этого конца:
+        if let SketchShape::Path { points, .. } = &mut sk.shapes[0] {
+            points[1].x = 25.0;
+        }
+        sk.solve_relations(&[]);
+        assert!((sk.dim_value(&dim).unwrap() - 10.0).abs() < 1e-3);
+
+        // Справочный размер (в скобках) не удерживает длину.
+        sk.set_driven(dim, true);
+        assert!(sk.is_driven(&dim));
+        if let SketchShape::Path { points, .. } = &mut sk.shapes[0] {
+            points[1].x = 25.0;
+        }
+        sk.solve_relations(&[]);
+        assert!((sk.dim_value(&dim).unwrap() - 25.0).abs() < 1e-3);
+
+        // Конфликт: одновременно горизонтальность, вертикальность и фиксированная длина 10.
+        sk.set_driven(dim, false);
+        sk.set_dim(&dim, 10.0).unwrap();
+        let _ = sk.align(Pick::Ref(DimRef::Point(0, 0)), Pick::Ref(DimRef::Point(0, 1)), Relation::Horizontal);
+        let _ = sk.align(Pick::Ref(DimRef::Point(0, 0)), Pick::Ref(DimRef::Point(0, 1)), Relation::Vertical);
+        sk.solve_relations(&[]);
+        assert!(
+            !sk.conflict_rels.is_empty() || !sk.conflict_dims.is_empty(),
+            "должен обнаружиться конфликт ограничений"
+        );
+        assert!(sk.conflict_refs().contains(&DimRef::Segment(0, 0)));
+
+        // Конфликт: точка 0 под замком, к точке 1 задан размер от начала координат X=10 и вертикальность с точкой 0.
+        let mut sk2 = Sketch::new(
+            Plane::TOP,
+            vec![SketchShape::Path {
+                points: vec![PathPoint::new(DVec2::ZERO), PathPoint::new(DVec2::new(10.0, 0.0))],
+                closed: false,
+            }],
+        );
+        sk2.set_lock(DimRef::Point(0, 0), true);
+        let dx_dim = Dim::Distance(DimRef::Origin, DimRef::Point(0, 1), DimMode::Horizontal);
+        sk2.store_dim(dx_dim);
+        sk2.set_dim(&dx_dim, 10.0).unwrap();
+        sk2.align(Pick::Ref(DimRef::Point(0, 0)), Pick::Ref(DimRef::Point(0, 1)), Relation::Vertical).unwrap();
+        sk2.solve_relations(&[]);
+        let refs2 = sk2.conflict_refs();
+        assert!(refs2.contains(&DimRef::Origin) && refs2.contains(&DimRef::Point(0, 1)), "{refs2:?}");
+
+        // Конфликт размера между двумя концами одного отрезка и вертикальности: красятся обе точки и отрезок.
+        let mut sk3 = Sketch::new(
+            Plane::TOP,
+            vec![SketchShape::Path {
+                points: vec![PathPoint::new(DVec2::ZERO), PathPoint::new(DVec2::new(10.0, 0.0))],
+                closed: false,
+            }],
+        );
+        let seg_dx = Dim::Distance(DimRef::Point(0, 0), DimRef::Point(0, 1), DimMode::Horizontal);
+        sk3.store_dim(seg_dx);
+        sk3.set_dim(&seg_dx, 10.0).unwrap();
+        sk3.align(Pick::Ref(DimRef::Point(0, 0)), Pick::Ref(DimRef::Point(0, 1)), Relation::Vertical).unwrap();
+        sk3.solve_relations(&[]);
+        let refs3 = sk3.conflict_refs();
+        assert!(refs3.contains(&DimRef::Point(0, 0)), "{refs3:?}");
+        assert!(refs3.contains(&DimRef::Point(0, 1)), "{refs3:?}");
+        assert!(refs3.contains(&DimRef::Segment(0, 0)), "{refs3:?}");
+    }
+
+    #[test]
+    fn snap_and_bind_to_other_closed_sketch() {
+        let _kernel = kernel();
+        let mut part = TestPart::default();
+
+        // Первый эскиз: редактируем его после создания второго закрытого эскиза.
+        let mut first = Sketch::new(Plane::TOP, vec![]);
+        first.shapes.push(path(&[(0.0, 0.0, 0.0), (5.0, 0.0, 0.0)], false));
+        let first_id = part.add("Эскиз1", FeatureKind::Sketch(first));
+
+        // Второй закрытый эскиз: отрезок (10, 0)-(30, 0) и окружность (50, 20, r=10).
+        let mut second = Sketch::new(Plane::TOP, vec![]);
+        second.shapes.push(path(&[(10.0, 0.0, 0.0), (30.0, 0.0, 0.0)], false));
+        second.shapes.push(SketchShape::Circle { cx: 50.0, cy: 20.0, r: 10.0 });
+        let second_id = part.add("Эскиз2", FeatureKind::Sketch(second));
+
+        part.refresh_ext(first_id);
+        let sk = part.part.sketch_mut(first_id).unwrap();
+
+        // Привязка к вершине, линии, середине линии, центру и точке на окружности другого эскиза.
+        assert_eq!(sk.pick_ref(DVec2::new(10.0, 0.0), 1.0), Some(DimRef::Ext(second_id, 0, 0, false)));
+        assert_eq!(
+            sk.pick_point(DVec2::new(20.0, 0.0), 1.0),
+            Some(Pick::Ref(DimRef::Ext(second_id, 0, EXT_MID_BASE, false)))
+        );
+        assert_eq!(sk.pick_ref(DVec2::new(14.0, 0.0), 1.0), Some(DimRef::Ext(second_id, 0, 0, true)));
+        assert_eq!(sk.pick_ref(DVec2::new(20.0, 0.0), 1.0), Some(DimRef::Ext(second_id, 0, 0, true)));
+        assert_eq!(sk.pick_ref(DVec2::new(50.0, 20.0), 1.0), Some(DimRef::Ext(second_id, 1, 0, false)));
+        assert_eq!(sk.pick_ref(DVec2::new(60.0, 20.0), 1.0), Some(DimRef::Ext(second_id, 1, EXT_QUAD_BASE, false)));
+
+        // Живое совмещение точки с точкой на окружности (60, 20) и равенство с линией второго эскиза (длина 20).
+        sk.align(Pick::Ref(DimRef::Ext(second_id, 1, EXT_QUAD_BASE, false)), Pick::Ref(DimRef::Point(0, 1)), Relation::Coincident)
+            .unwrap();
+        assert!((sk.shapes[0].points()[1] - DVec2::new(60.0, 20.0)).length() < 1e-6);
+
+        sk.apply_relation(DimRef::Ext(second_id, 0, 0, true), DimRef::Segment(0, 0), Relation::Equal).unwrap();
+        let len = (sk.shapes[0].points()[1] - sk.shapes[0].points()[0]).length();
+        assert!((len - 20.0).abs() < 1e-4, "длина должна стать равной отрезку другого эскиза (20): {len}");
+    }
+
+    #[test]
+    fn section_plane_contour_hatch_and_dimension_refs() {
+        let _kernel = kernel();
+        let mut part = TestPart::default();
+        // Куб [0..20, 0..20, 0..20] со сквозным круглым отверстием r=4 в центре (10, 10).
+        let base_sk = part.add("Основа", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 20.0, 20.0)])));
+        part.add("Бобышка", FeatureKind::Boss { sketch: base_sk, depth: 20.0, flip: false });
+        let hole_sk = part.add(
+            "Отверстие",
+            FeatureKind::Sketch(Sketch::new(
+                Plane::TOP,
+                vec![SketchShape::Circle { cx: 10.0, cy: 10.0, r: 4.0 }],
+            )),
+        );
+        part.add("Вырез", FeatureKind::Cut { sketch: hole_sk, depth: 20.0, through_all: true, flip: true });
+        let body = part.rebuild(None).unwrap();
+        let mesh = RenderMesh::from_shape(&body);
+
+        // Касание верхней грани z = 20 не считается разрезом сквозь объект.
+        let top_plane = Plane::from_normal(DVec3::new(0.0, 0.0, 20.0), DVec3::Z);
+        let top_sec = mesh.slice_plane(top_plane.origin, top_plane.x, top_plane.y);
+        assert!(top_sec.contours.is_empty(), "касание грани не должно давать штриховку среза");
+
+        // Плоскость z = 10 проходит сквозь куб с отверстием: два контура (квадрат + отверстие) и штриховка.
+        let mid_plane = Plane::from_normal(DVec3::new(0.0, 0.0, 10.0), DVec3::Z);
+        let sec = mesh.slice_plane(mid_plane.origin, mid_plane.x, mid_plane.y);
+        assert_eq!(sec.contours.len(), 2, "ожидались внешний квадрат и внутреннее отверстие: {}", sec.contours.len());
+        assert!(!sec.hatch_lines.is_empty(), "должна быть штриховка среза");
+        // Внутри отверстия (10, 10) радиуса 4 штриховок быть не должно.
+        let center = DVec2::new(10.0, 10.0);
+        for &(a, b) in &sec.hatch_lines {
+            let mid = (a + b) * 0.5;
+            assert!((mid - center).length() >= 3.8 || (b - a).length() > 8.0, "штрих заехал в отверстие: {a:?}..{b:?}");
+        }
+        assert!(sec.vertices.iter().any(|p| (*p - DVec2::ZERO).length() < 0.1));
+        assert!(sec.midpoints.iter().any(|p| (*p - DVec2::new(10.0, 0.0)).length() < 0.1));
+
+        // В новом эскизе на плоскости x = 10 (разрез поперёк куба и сквозного отверстия: две отдельные стенки)
+        // углы и стороны контура пересечения доступны как внешние ссылки `BODY`.
+        let vert_plane = Plane::from_normal(DVec3::new(10.0, 0.0, 0.0), DVec3::X);
+        let vsec = mesh.slice_plane(vert_plane.origin, vert_plane.x, vert_plane.y);
+        assert_eq!(vsec.contours.len(), 2, "по обе стороны от отверстия должны быть 2 замкнутых контура среза");
+        let sec_sk_id = part.add("Эскиз_сечения", FeatureKind::Sketch(Sketch::new(vert_plane, vec![])));
+        part.refresh_ext(sec_sk_id);
+        let sk = part.part.sketch_mut(sec_sk_id).unwrap();
+        let corner_in_2d = vert_plane.to_local(DVec3::new(10.0, 6.0, 20.0));
+        let side_in_2d = vert_plane.to_local(DVec3::new(10.0, 6.0, 10.0));
+        assert!(matches!(sk.pick_ref(corner_in_2d, 0.5), Some(DimRef::Ext(BODY, _, _, false))));
+        assert!(matches!(sk.pick_ref(side_in_2d, 0.5), Some(DimRef::Ext(BODY, _, _, true))));
+    }
+
+    #[test]
+    fn revolve_boss_cylinder_ring_and_partial() {
+        let _kernel = kernel();
+        // 1. Вращение прямоугольника вокруг собственной левой стороны (SketchY) на 360° — сплошной цилиндр.
+        let mut part = TestPart::default();
+        let sk1 = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::FRONT, vec![rect(0.0, 0.0, 10.0, 20.0)])));
+        part.add(
+            "Бобышка-Вращать",
+            FeatureKind::Revolve { sketch: sk1, angle: 360.0, axis: RevolveAxis::SketchY, flip: false },
+        );
+        let body = part.rebuild(None).unwrap();
+        let mesh = RenderMesh::from_shape(&body);
+        let (lo, hi) = mesh.bounds.unwrap();
+        assert!((lo.x + 10.0).abs() < 0.1 && (hi.x - 10.0).abs() < 0.1, "{lo:?}..{hi:?}");
+        assert!((lo.y + 10.0).abs() < 0.1 && (hi.y - 10.0).abs() < 0.1, "{lo:?}..{hi:?}");
+        assert!(lo.z.abs() < 0.1 && (hi.z - 20.0).abs() < 0.1, "{lo:?}..{hi:?}");
+        assert!(mesh.pick_hit(DVec3::new(0.0, 0.0, 50.0), -DVec3::Z).is_some());
+
+        // 2. Вращение смещённого прямоугольника вокруг штриховой осевой линии на 180° — полукольцо.
+        let mut part2 = TestPart::default();
+        let mut s2 = Sketch::new(Plane::FRONT, vec![rect(10.0, 0.0, 10.0, 15.0)]);
+        s2.shapes.push(SketchShape::Path {
+            points: vec![
+                PathPoint { id: 0, x: 0.0, y: 0.0, bulge: 0.0, construction: true },
+                PathPoint { id: 0, x: 0.0, y: 20.0, bulge: 0.0, construction: true },
+            ],
+            closed: false,
+        });
+        assert_eq!(s2.default_revolve_axis(), RevolveAxis::Segment(1, 0));
+        let sk2 = part2.add("Эскиз", FeatureKind::Sketch(s2));
+        part2.add(
+            "Бобышка-Вращать",
+            FeatureKind::Revolve { sketch: sk2, angle: 180.0, axis: RevolveAxis::Segment(1, 0), flip: false },
+        );
+        let body2 = part2.rebuild(None).unwrap();
+        let mesh2 = RenderMesh::from_shape(&body2);
+        // В центре (0, 0) отверстие (r_in=10), половина кольца отсутствует с одной из сторон оси Y.
+        assert!(mesh2.pick_hit(DVec3::new(0.0, 0.0, 50.0), -DVec3::Z).is_none());
+        let has_pos_y = mesh2.pick_hit(DVec3::new(0.0, 15.0, 50.0), -DVec3::Z).is_some();
+        let has_neg_y = mesh2.pick_hit(DVec3::new(0.0, -15.0, 50.0), -DVec3::Z).is_some();
+        assert!(has_pos_y != has_neg_y, "ожидалась половина кольца на 180°: +y={has_pos_y}, -y={has_neg_y}");
+
+        // 3. Ось пересекает середину контура — понятная ошибка.
+        let mut part3 = TestPart::default();
+        let sk3 = part3.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::FRONT, vec![rect(-5.0, 0.0, 10.0, 10.0)])));
+        part3.add(
+            "Бобышка-Вращать",
+            FeatureKind::Revolve { sketch: sk3, angle: 360.0, axis: RevolveAxis::SketchY, flip: false },
+        );
+        assert!(part3.rebuild(None).is_none());
+        assert!(part3.part.features[1].error.as_deref().unwrap_or("").contains("пересекает"));
     }
 }

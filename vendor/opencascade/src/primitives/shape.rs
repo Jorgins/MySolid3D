@@ -804,12 +804,35 @@ impl Shape {
         mesher.mesh()
     }
 
+    /// Триангулирует тело один раз и возвращает сетку для каждой грани.
+    pub fn mesh_faces_with_tolerance(&self, triangulation_tolerance: f64) -> Result<Vec<crate::mesh::FaceMesh>, Error> {
+        let mesher = Mesher::try_new(self, triangulation_tolerance)?;
+        Ok(mesher.mesh_faces())
+    }
+
     pub fn edges(&self) -> EdgeIterator {
         let explorer = ffi::top_exp::TopExp_Explorer_new(
             &self.inner,
             ffi::top_abs::TopAbs_ShapeEnum::TopAbs_EDGE,
         );
         EdgeIterator { explorer }
+    }
+
+    /// Уникальные рёбра тела по топологической карте OpenCascade (без дублей от смежных граней).
+    pub fn unique_edges(&self) -> Vec<crate::primitives::Edge> {
+        let mut map = ffi::top_tools::new_indexed_map_of_shape();
+        ffi::top_exp::TopExp::MapShapes(
+            &self.inner,
+            ffi::top_abs::TopAbs_ShapeEnum::TopAbs_EDGE,
+            map.pin_mut(),
+        );
+        let n = map.Extent();
+        let mut out = Vec::with_capacity(n as usize);
+        for i in 1..=n {
+            let edge = ffi::topo_ds::TopoDS::Edge(map.FindKey(i));
+            out.push(crate::primitives::Edge::from_edge(edge));
+        }
+        out
     }
 
     pub fn faces(&self) -> FaceIterator {

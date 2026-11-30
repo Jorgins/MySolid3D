@@ -1,5 +1,5 @@
 use crate::{
-    primitives::{FaceOrientation, Shape},
+    primitives::{Face, FaceOrientation, Shape},
     Error,
 };
 use cxx::UniquePtr;
@@ -10,6 +10,14 @@ use opencascade_sys as ffi;
 pub struct Mesh {
     pub vertices: Vec<DVec3>,
     pub uvs: Vec<DVec2>,
+    pub normals: Vec<DVec3>,
+    pub indices: Vec<usize>,
+}
+
+/// Триангуляция отдельной грани тела, полученная за один проход мешера.
+pub struct FaceMesh {
+    pub face: Face,
+    pub vertices: Vec<DVec3>,
     pub normals: Vec<DVec3>,
     pub indices: Vec<usize>,
 }
@@ -27,6 +35,69 @@ impl Mesher {
         } else {
             Err(Error::TriangulationFailed)
         }
+    }
+
+    /// Извлекает сетку каждой грани без повторного запуска `BRepMesh_IncrementalMesh`.
+    pub fn mesh_faces(mut self) -> Vec<FaceMesh> {
+        let mut out = Vec::new();
+        let triangulated_shape = Shape::from_shape(self.inner.pin_mut().Shape());
+
+        for face in triangulated_shape.faces() {
+            let mut location = ffi::top_loc::Location_new();
+            let triangulation_handle =
+                ffi::b_rep::BRep_Tool_Triangulation(&face.inner, location.pin_mut());
+            let Ok(triangulation) = ffi::poly::Handle_Poly_Triangulation_Get(&triangulation_handle)
+            else {
+                continue;
+            };
+
+            let face_point_count = triangulation.NbNodes();
+            let tri_count = triangulation.NbTriangles();
+            if face_point_count <= 0 || tri_count <= 0 {
+                continue;
+            }
+
+            let trsf = ffi::top_loc::TopLoc_Location_Transformation(&location);
+            let mut vertices = Vec::with_capacity(face_point_count as usize);
+            for i in 1..=face_point_count {
+                let mut point = ffi::poly::Poly_Triangulation_Node(triangulation, i);
+                point.pin_mut().Transform(&trsf);
+                vertices.push(dvec3(point.X(), point.Y(), point.Z()));
+            }
+
+            ffi::b_rep_lib::BRepLib_ToolTriangulatedShape::ComputeNormals(
+                &face.inner,
+                &triangulation_handle,
+            );
+
+            let mut normals = Vec::new();
+            if triangulation.HasNormals() {
+                normals.reserve(face_point_count as usize);
+                for i in 1..=face_point_count {
+                    let normal = ffi::poly::Poly_Triangulation_Normal(triangulation, i);
+                    normals.push(dvec3(normal.X(), normal.Y(), normal.Z()));
+                }
+            }
+
+            let mut indices = Vec::with_capacity(tri_count as usize * 3);
+            let forward = face.orientation() == FaceOrientation::Forward;
+            for i in 1..=tri_count {
+                let triangle = triangulation.Triangle(i);
+                if forward {
+                    indices.push(triangle.Value(1) as usize - 1);
+                    indices.push(triangle.Value(2) as usize - 1);
+                    indices.push(triangle.Value(3) as usize - 1);
+                } else {
+                    indices.push(triangle.Value(3) as usize - 1);
+                    indices.push(triangle.Value(2) as usize - 1);
+                    indices.push(triangle.Value(1) as usize - 1);
+                }
+            }
+
+            out.push(FaceMesh { face, vertices, normals, indices });
+        }
+
+        out
     }
 
     pub fn mesh(mut self) -> Result<Mesh, Error> {

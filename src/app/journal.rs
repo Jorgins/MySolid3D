@@ -160,11 +160,18 @@ fn feature_name(part: &Part, id: u64) -> String {
 
 fn summary(part: &Part, f: &Feature) -> String {
     match &f.kind {
+        FeatureKind::Plane(_) => "вспомогательная плоскость".into(),
         FeatureKind::Sketch(s) => format!("эскиз: фигур {}, размеров {}", s.shapes.len(), s.dims.len()),
         FeatureKind::Boss { sketch, depth, flip } => format!(
             "бобышка из «{}», глубина {} мм{}",
             feature_name(part, *sketch),
             fmt_mm(*depth),
+            if *flip { ", в обратную сторону" } else { "" }
+        ),
+        FeatureKind::Revolve { sketch, angle, flip, .. } => format!(
+            "бобышка вращением из «{}», угол {}°{}",
+            feature_name(part, *sketch),
+            fmt_mm(*angle),
             if *flip { ", в обратную сторону" } else { "" }
         ),
         FeatureKind::Cut { sketch, depth, through_all, flip } => format!(
@@ -224,6 +231,23 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
             FeatureKind::Boss { depth: d2, flip: f2, sketch: s2 },
         ) => {
             was(*d1, *d2, "глубина", &mut out);
+            if f1 != f2 {
+                out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
+            }
+            if s1 != s2 {
+                out.push("другой эскиз".into());
+            }
+        }
+        (
+            FeatureKind::Revolve { angle: a1, axis: x1, flip: f1, sketch: s1 },
+            FeatureKind::Revolve { angle: a2, axis: x2, flip: f2, sketch: s2 },
+        ) => {
+            if a1 != a2 {
+                out.push(format!("угол {} → {}°", fmt_mm(*a1), fmt_mm(*a2)));
+            }
+            if x1 != x2 {
+                out.push("другая ось вращения".into());
+            }
             if f1 != f2 {
                 out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
             }

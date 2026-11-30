@@ -1,0 +1,156 @@
+{
+  "features": [
+    {
+      "id": 1,
+      "name": "Эскиз1",
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "origin": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "x": [
+              1.0,
+              0.0,
+              0.0
+            ],
+            "y": [
+              0.0,
+              0.0,
+              1.0
+            ]
+          },
+          "shapes": [
+            {
+              "Rect": {
+                "x": 0.0,
+                "y": 0.0,
+                "w": 40.0,
+                "h": 38.0
+              }
+            }
+          ],
+          "dims": [],
+          "image": null,
+          "dim_places": [],
+          "region_sel": []
+        }
+      }
+    },
+    {
+      "id": 2,
+      "name": "Бобышка-Вытянуть1",
+      "kind": {
+        "Boss": {
+          "sketch": 1,
+          "depth": 30.0,
+          "flip": false
+        }
+      }
+    },
+    {
+      "id": 3,
+      "name": "Эскиз2",
+      "kind": {
+        "Sketch": {
+          "plane": {
+            "origin": [
+              40.0,
+              -15.0,
+              19.0
+            ],
+            "x": [
+              0.0,
+              1.0,
+              -0.0
+            ],
+            "y": [
+              0.0,
+              0.0,
+              1.0
+            ]
+          },
+          "shapes": [
+            {
+              "Circle": {
+                "cx": 0.0,
+                "cy": -10.0,
+                "r": 6.0
+              }
+            }
+          ],
+          "dims": [
+            {
+              "Distance": [
+                {
+                  "Point": [
+                    0,
+                    0
+                  ]
+                },
+                {
+                  "Ext": [
+                    1,
+                    0,
+                    1,
+                    false
+                  ]
+                },
+                "Vertical"
+              ]
+            }
+          ],
+          "image": null,
+          "dim_places": [
+            [
+              {
+                "Distance": [
+                  {
+                    "Point": [
+                      0,
+                      0
+                    ]
+                  },
+                  {
+                    "Ext": [
+                      1,
+                      0,
+                      1,
+                      false
+                    ]
+                  },
+                  "Vertical"
+                ]
+              },
+              [
+                26.873881729923067,
+                -11.025004808260626
+              ]
+            ]
+          ],
+          "region_sel": []
+        }
+      }
+    },
+    {
+      "id": 4,
+      "name": "Вырез-Вытянуть1",
+      "kind": {
+        "Cut": {
+          "sketch": 3,
+          "depth": 30.0,
+          "through_all": true,
+          "flip": false
+        }
+      }
+    }
+  ],
+  "next_id": 4,
+  "groups": [],
+  "color": null,
+  "face_colors": [],
+  "material": "Plastic",
+  "edge_dirs": {}
+}
