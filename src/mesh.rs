@@ -3,7 +3,7 @@
 use glam::{DVec2, DVec3};
 use opencascade::primitives::Shape;
 
-const MESH_TOLERANCE: f64 = 0.02;
+const MESH_TOLERANCE: f64 = 0.045;
 
 /// Максимум треугольников в листе пространственного дерева.
 const BVH_LEAF_MAX: usize = 8;
@@ -104,8 +104,13 @@ pub struct RenderMesh {
 impl RenderMesh {
     /// Строит сетку показа из B-Rep тела за один проход тесселяции.
     pub fn from_shape(shape: &Shape) -> RenderMesh {
+        Self::from_shape_with_tolerance(shape, MESH_TOLERANCE)
+    }
+
+    /// Строит сетку показа из B-Rep тела с заданным допуском тесселяции (мм).
+    pub fn from_shape_with_tolerance(shape: &Shape, tolerance: f64) -> RenderMesh {
         let mut out = RenderMesh::default();
-        let Ok(face_meshes) = shape.mesh_faces_with_tolerance(MESH_TOLERANCE) else {
+        let Ok(face_meshes) = shape.mesh_faces_with_tolerance(tolerance) else {
             return out;
         };
 

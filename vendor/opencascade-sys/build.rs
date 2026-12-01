@@ -128,9 +128,29 @@ struct OcctConfig {
 }
 
 impl OcctConfig {
-    /// Find OpenCASCADE library using cmake
+    /// Find OpenCASCADE library using cmake (или переиспользовать уже собранный в target/<profile>/OCCT).
     fn detect() -> Self {
         println!("cargo:rerun-if-env-changed=DEP_OCCT_ROOT");
+
+        if let Ok(out_dir) = std::env::var("OUT_DIR") {
+            let occt_root = std::path::PathBuf::from(out_dir).join("../../../../OCCT");
+            let inc = occt_root.join("include");
+            let lib = occt_root.join("lib");
+            if inc.join("Standard_Handle.hxx").is_file()
+                && (lib.join("TKBRep.lib").is_file() || lib.join("libTKBRep.a").is_file())
+            {
+                let norm = |p: &std::path::Path| {
+                    let s = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                    let text = s.to_string_lossy();
+                    std::path::PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(&text))
+                };
+                return Self {
+                    include_dir: norm(&inc),
+                    library_dir: norm(&lib),
+                    is_dynamic: false,
+                };
+            }
+        }
 
         // Add path to builtin OCCT
         #[cfg(feature = "builtin")]

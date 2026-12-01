@@ -5,12 +5,16 @@ mod app;
 mod cad_worker;
 mod camera;
 mod commands;
+mod export;
 mod mesh;
 mod model;
 mod render;
 mod server;
 mod sketch;
 mod svg;
+mod textures;
+mod thumb;
+mod win_assoc;
 
 use eframe::egui;
 

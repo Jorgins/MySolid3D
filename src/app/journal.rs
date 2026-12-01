@@ -12,7 +12,18 @@
 //! когда появляется шаг для Ctrl+Z), поэтому журнал видит любые правки — мышью, вводом чисел или через API.
 
 use super::*;
-use crate::model::{Feature, FeatureKind};
+use crate::model::{ExtrudeStart, Feature, FeatureKind};
+
+fn start_summary(start: ExtrudeStart) -> String {
+    match start {
+        ExtrudeStart::SketchPlane => String::new(),
+        ExtrudeStart::Offset(d) => format!(", отступ {} мм", fmt_mm(d)),
+        ExtrudeStart::Vertex(Some(p)) => {
+            format!(", от вершины ({}; {}; {})", fmt_mm(p.x), fmt_mm(p.y), fmt_mm(p.z))
+        }
+        ExtrudeStart::Vertex(None) => ", от вершины (не выбрана)".into(),
+    }
+}
 
 /// Сколько последних записей показывать в окне журнала.
 const SHOWN_ENTRIES: usize = 200;
@@ -162,26 +173,77 @@ fn summary(part: &Part, f: &Feature) -> String {
     match &f.kind {
         FeatureKind::Plane(_) => "вспомогательная плоскость".into(),
         FeatureKind::Sketch(s) => format!("эскиз: фигур {}, размеров {}", s.shapes.len(), s.dims.len()),
-        FeatureKind::Boss { sketch, depth, flip } => format!(
-            "бобышка из «{}», глубина {} мм{}",
-            feature_name(part, *sketch),
-            fmt_mm(*depth),
-            if *flip { ", в обратную сторону" } else { "" }
-        ),
+        FeatureKind::Boss { sketch, depth, flip, both, depth2, start, .. } => {
+            let st = start_summary(*start);
+            if *both {
+                format!(
+                    "бобышка из «{}», в обе стороны: {} и {} мм{}{st}",
+                    feature_name(part, *sketch),
+                    fmt_mm(*depth),
+                    fmt_mm(*depth2),
+                    if *flip { ", направление развёрнуто" } else { "" }
+                )
+            } else {
+                format!(
+                    "бобышка из «{}», глубина {} мм{}{st}",
+                    feature_name(part, *sketch),
+                    fmt_mm(*depth),
+                    if *flip { ", в обратную сторону" } else { "" }
+                )
+            }
+        }
         FeatureKind::Revolve { sketch, angle, flip, .. } => format!(
             "бобышка вращением из «{}», угол {}°{}",
             feature_name(part, *sketch),
             fmt_mm(*angle),
             if *flip { ", в обратную сторону" } else { "" }
         ),
-        FeatureKind::Cut { sketch, depth, through_all, flip } => format!(
-            "вырез из «{}», {}{}",
+        FeatureKind::Helix { sketch, pitch, turns, cut, .. } => format!(
+            "{} из «{}», шаг {} мм, витков {}",
+            if *cut { "спиральный вырез" } else { "спираль" },
             feature_name(part, *sketch),
-            if *through_all { "насквозь".to_string() } else { format!("глубина {} мм", fmt_mm(*depth)) },
-            if *flip { ", в обратную сторону" } else { "" }
+            fmt_mm(*pitch),
+            fmt_mm(*turns)
         ),
+        FeatureKind::Sweep { sketch, path_sketch, cut, .. } => format!(
+            "{} из «{}» по траектории «{}»",
+            if *cut { "вырез по траектории" } else { "протяжка по траектории" },
+            feature_name(part, *sketch),
+            feature_name(part, *path_sketch)
+        ),
+        FeatureKind::Cut { sketch, depth, through_all, flip, both, through_all2, depth2, start } => {
+            let st = start_summary(*start);
+            let side1 = if *through_all { "насквозь".to_string() } else { format!("{} мм", fmt_mm(*depth)) };
+            if *both {
+                let side2 = if *through_all2 { "насквозь".to_string() } else { format!("{} мм", fmt_mm(*depth2)) };
+                format!(
+                    "вырез из «{}», в обе стороны: {} и {}{}{st}",
+                    feature_name(part, *sketch),
+                    side1,
+                    side2,
+                    if *flip { ", направление развёрнуто" } else { "" }
+                )
+            } else {
+                format!(
+                    "вырез из «{}», {}{}{st}",
+                    feature_name(part, *sketch),
+                    if *through_all { "насквозь".to_string() } else { format!("глубина {side1}") },
+                    if *flip { ", в обратную сторону" } else { "" }
+                )
+            }
+        }
         FeatureKind::Fillet { edges, radius } => format!("скругление R{} мм, рёбер {}", fmt_mm(*radius), edges.len()),
         FeatureKind::Chamfer { edges, distance } => format!("фаска {} мм, рёбер {}", fmt_mm(*distance), edges.len()),
+        FeatureKind::Boolean { op, target, tool, .. } => {
+            let a = target.map_or_else(|| "Основное тело".to_string(), |id| feature_name(part, id));
+            format!("булева операция «{}» ({} и «{}»)", op.label(), a, feature_name(part, *tool))
+        }
+        FeatureKind::ImportBody { offset, .. } => format!(
+            "импортированное тело ({}, {}, {}) мм",
+            fmt_mm(offset[0]),
+            fmt_mm(offset[1]),
+            fmt_mm(offset[2])
+        ),
     }
 }
 
@@ -227,20 +289,32 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
             }
         }
         (
-            FeatureKind::Boss { depth: d1, flip: f1, sketch: s1 },
-            FeatureKind::Boss { depth: d2, flip: f2, sketch: s2 },
+            FeatureKind::Boss { depth: d1, flip: f1, both: b1, depth2: db1, sketch: s1, separate: p1, start: st1 },
+            FeatureKind::Boss { depth: d2, flip: f2, both: b2, depth2: db2, sketch: s2, separate: p2, start: st2 },
         ) => {
             was(*d1, *d2, "глубина", &mut out);
+            if b1 != b2 {
+                out.push(if *b2 { "в обе стороны" } else { "в одну сторону" }.into());
+            }
+            if *b2 || *b1 {
+                was(*db1, *db2, "в другую сторону", &mut out);
+            }
             if f1 != f2 {
                 out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
+            }
+            if p1 != p2 {
+                out.push(if *p2 { "как отдельное тело" } else { "в основное тело" }.into());
+            }
+            if st1 != st2 {
+                out.push(format!("плоскость старта: {}", st2.label()));
             }
             if s1 != s2 {
                 out.push("другой эскиз".into());
             }
         }
         (
-            FeatureKind::Revolve { angle: a1, axis: x1, flip: f1, sketch: s1 },
-            FeatureKind::Revolve { angle: a2, axis: x2, flip: f2, sketch: s2 },
+            FeatureKind::Revolve { angle: a1, axis: x1, flip: f1, sketch: s1, separate: p1 },
+            FeatureKind::Revolve { angle: a2, axis: x2, flip: f2, sketch: s2, separate: p2 },
         ) => {
             if a1 != a2 {
                 out.push(format!("угол {} → {}°", fmt_mm(*a1), fmt_mm(*a2)));
@@ -251,23 +325,140 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
             if f1 != f2 {
                 out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
             }
+            if p1 != p2 {
+                out.push(if *p2 { "как отдельное тело" } else { "в основное тело" }.into());
+            }
             if s1 != s2 {
                 out.push("другой эскиз".into());
             }
         }
         (
-            FeatureKind::Cut { depth: d1, through_all: t1, flip: f1, sketch: s1 },
-            FeatureKind::Cut { depth: d2, through_all: t2, flip: f2, sketch: s2 },
+            FeatureKind::Cut {
+                depth: d1,
+                through_all: t1,
+                flip: f1,
+                both: b1,
+                through_all2: tt1,
+                depth2: db1,
+                sketch: s1,
+                start: st1,
+            },
+            FeatureKind::Cut {
+                depth: d2,
+                through_all: t2,
+                flip: f2,
+                both: b2,
+                through_all2: tt2,
+                depth2: db2,
+                sketch: s2,
+                start: st2,
+            },
         ) => {
             was(*d1, *d2, "глубина", &mut out);
             if t1 != t2 {
                 out.push(if *t2 { "насквозь" } else { "на глубину" }.into());
             }
+            if b1 != b2 {
+                out.push(if *b2 { "в обе стороны" } else { "в одну сторону" }.into());
+            }
+            if *b2 || *b1 {
+                was(*db1, *db2, "в другую сторону", &mut out);
+                if tt1 != tt2 {
+                    out.push(if *tt2 { "сторона 2: насквозь" } else { "сторона 2: на глубину" }.into());
+                }
+            }
             if f1 != f2 {
                 out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
             }
+            if st1 != st2 {
+                out.push(format!("плоскость старта: {}", st2.label()));
+            }
             if s1 != s2 {
                 out.push("другой эскиз".into());
+            }
+        }
+        (
+            FeatureKind::Helix {
+                pitch: p1,
+                turns: t1,
+                section_diameter: sd1,
+                axis: ax1,
+                mode: m1,
+                flip: f1,
+                left_hand: lh1,
+                cut: c1,
+                separate: sp1,
+                ..
+            },
+            FeatureKind::Helix {
+                pitch: p2,
+                turns: t2,
+                section_diameter: sd2,
+                axis: ax2,
+                mode: m2,
+                flip: f2,
+                left_hand: lh2,
+                cut: c2,
+                separate: sp2,
+                ..
+            },
+        ) => {
+            was(*p1, *p2, "шаг", &mut out);
+            if t1 != t2 {
+                out.push(format!("витков {} → {}", fmt_mm(*t1), fmt_mm(*t2)));
+            }
+            was(*sd1, *sd2, "диаметр витка", &mut out);
+            if ax1 != ax2 {
+                out.push("другая ось спирали".into());
+            }
+            if m1 != m2 {
+                out.push("изменён режим спирали".into());
+            }
+            if f1 != f2 {
+                out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
+            }
+            if lh1 != lh2 {
+                out.push(if *lh2 { "левая спираль" } else { "правая спираль" }.into());
+            }
+            if c1 != c2 {
+                out.push(if *c2 { "режим выреза" } else { "режим добавления" }.into());
+            }
+            if sp1 != sp2 {
+                out.push(if *sp2 { "как отдельное тело" } else { "в основное тело" }.into());
+            }
+        }
+        (
+            FeatureKind::Sweep {
+                sketch: s1,
+                path_sketch: ps1,
+                path_shape: psh1,
+                frenet: fr1,
+                cut: c1,
+                separate: sp1,
+            },
+            FeatureKind::Sweep {
+                sketch: s2,
+                path_sketch: ps2,
+                path_shape: psh2,
+                frenet: fr2,
+                cut: c2,
+                separate: sp2,
+            },
+        ) => {
+            if s1 != s2 {
+                out.push("другой профиль".into());
+            }
+            if ps1 != ps2 || psh1 != psh2 {
+                out.push("другая траектория".into());
+            }
+            if fr1 != fr2 {
+                out.push(if *fr2 { "режим Френе" } else { "без скручивания" }.into());
+            }
+            if c1 != c2 {
+                out.push(if *c2 { "режим выреза" } else { "режим добавления" }.into());
+            }
+            if sp1 != sp2 {
+                out.push(if *sp2 { "как отдельное тело" } else { "в основное тело" }.into());
             }
         }
         (FeatureKind::Fillet { edges: e1, radius: r1 }, FeatureKind::Fillet { edges: e2, radius: r2 })

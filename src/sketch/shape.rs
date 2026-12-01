@@ -10,6 +10,10 @@ fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
+fn is_zero_vec(v: &[f64; 2]) -> bool {
+    v[0] == 0.0 && v[1] == 0.0
+}
+
 /// Плоскость эскиза: начало и два единичных ортогональных вектора.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plane {
@@ -48,9 +52,11 @@ impl Plane {
     }
 }
 
-/// Точка контура. `bulge` описывает сегмент от этой точки к следующей:
+/// Точка контура. `bulge` описывает дуговой сегмент от этой точки к следующей:
 /// 0 — отрезок, иначе дуга (тангенс четверти её угла; «+» — против часовой стрелки).
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+/// Векторы `in_vec` и `out_vec` (относительно `pos`) задают кубическую кривую Безье;
+/// `smooth_vec` держит входящий и исходящий векторы коллинеарными (иначе — под углом).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct PathPoint {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub id: u64,
@@ -61,6 +67,12 @@ pub struct PathPoint {
     /// Сегмент от этой точки — линия построения (штриховая): в тело не входит.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub construction: bool,
+    #[serde(default, skip_serializing_if = "is_zero_vec")]
+    pub in_vec: [f64; 2],
+    #[serde(default, skip_serializing_if = "is_zero_vec")]
+    pub out_vec: [f64; 2],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub smooth_vec: bool,
 }
 
 impl PartialEq for PathPoint {
@@ -69,16 +81,31 @@ impl PartialEq for PathPoint {
             && self.y == other.y
             && self.bulge == other.bulge
             && self.construction == other.construction
+            && self.in_vec == other.in_vec
+            && self.out_vec == other.out_vec
+            && self.smooth_vec == other.smooth_vec
     }
 }
 
 impl PathPoint {
     pub fn new(p: DVec2) -> Self {
-        Self { id: 0, x: p.x, y: p.y, bulge: 0.0, construction: false }
+        Self { id: 0, x: p.x, y: p.y, ..Default::default() }
     }
 
     pub fn pos(&self) -> DVec2 {
         DVec2::new(self.x, self.y)
+    }
+
+    pub fn in_handle(&self) -> DVec2 {
+        DVec2::from(self.in_vec)
+    }
+
+    pub fn out_handle(&self) -> DVec2 {
+        DVec2::from(self.out_vec)
+    }
+
+    pub fn has_handles(&self) -> bool {
+        !is_zero_vec(&self.in_vec) || !is_zero_vec(&self.out_vec)
     }
 }
 
@@ -133,6 +160,26 @@ pub fn segment_points(a: DVec2, b: DVec2, bulge: f64, out: &mut Vec<DVec2>) {
         out.push(center + DVec2::new(ang.cos(), ang.sin()) * r);
     }
     out.push(b);
+}
+
+/// Является ли сегмент `a → b` кубической кривой Безье (задана хотя бы одна ручка кривизны).
+pub fn is_bezier_seg(a: &PathPoint, b: &PathPoint) -> bool {
+    a.out_handle().length_squared() > 1e-18 || b.in_handle().length_squared() > 1e-18
+}
+
+/// Точка на кубической кривой Безье `(p0, p1, p2, p3)` при параметре `t ∈ [0, 1]`.
+pub fn cubic_eval(p0: DVec2, p1: DVec2, p2: DVec2, p3: DVec2, t: f64) -> DVec2 {
+    let mt = 1.0 - t;
+    p0 * (mt * mt * mt) + p1 * (3.0 * mt * mt * t) + p2 * (3.0 * mt * t * t) + p3 * (t * t * t)
+}
+
+/// Добавляет в `out` точки кубической кривой Безье `p0 → p3` (без `p0`, включая `p3`).
+pub fn cubic_points(p0: DVec2, p1: DVec2, p2: DVec2, p3: DVec2, steps: usize, out: &mut Vec<DVec2>) {
+    let steps = steps.max(4);
+    for i in 1..steps {
+        out.push(cubic_eval(p0, p1, p2, p3, i as f64 / steps as f64));
+    }
+    out.push(p3);
 }
 
 pub(crate) fn point_in_polygon(poly: &[DVec2], p: DVec2) -> bool {
@@ -200,7 +247,7 @@ impl SketchShape {
         let b = center + DVec2::new((s0 + sweep).cos(), (s0 + sweep).sin()) * radius;
         let bulge = (sweep / 4.0).tan();
         Ok(Self::Path {
-            points: vec![PathPoint { id: 0, x: a.x, y: a.y, bulge, construction: false }, PathPoint::new(b)],
+            points: vec![PathPoint { id: 0, x: a.x, y: a.y, bulge, ..Default::default() }, PathPoint::new(b)],
             closed: false,
         })
     }
@@ -220,6 +267,32 @@ impl SketchShape {
             }
             SketchShape::Circle { cx, cy, .. } => vec![DVec2::new(*cx, *cy)],
             SketchShape::Path { points, .. } => points.iter().map(PathPoint::pos).collect(),
+        }
+    }
+
+    /// Добавляет в `out` точки сегмента `i` (отрезка, дуги или кривой Безье).
+    pub fn segment_outline(&self, i: usize, out: &mut Vec<DVec2>) -> bool {
+        match self {
+            SketchShape::Path { points, closed } => {
+                let n = points.len();
+                let count = if *closed { n } else { n.saturating_sub(1) };
+                if i >= count {
+                    return false;
+                }
+                let a = &points[i];
+                let b = &points[(i + 1) % n];
+                if is_bezier_seg(a, b) {
+                    cubic_points(a.pos(), a.pos() + a.out_handle(), b.pos() + b.in_handle(), b.pos(), 24, out);
+                } else {
+                    segment_points(a.pos(), b.pos(), a.bulge, out);
+                }
+                true
+            }
+            _ => {
+                let Some((a, b, bulge)) = self.segment(i) else { return false };
+                segment_points(a, b, bulge, out);
+                true
+            }
         }
     }
 
@@ -259,6 +332,8 @@ impl SketchShape {
                 for p in points.iter_mut() {
                     let q = map(p.pos());
                     (p.x, p.y) = (q.x, q.y);
+                    p.in_vec = [p.in_vec[0] * sx, p.in_vec[1] * sy];
+                    p.out_vec = [p.out_vec[0] * sx, p.out_vec[1] * sy];
                     // Отражение по одной оси разворачивает и дугу.
                     if sx * sy < 0.0 {
                         p.bulge = -p.bulge;
@@ -315,6 +390,10 @@ impl SketchShape {
                 for p in points {
                     let q = turn(p.pos());
                     (p.x, p.y) = (q.x, q.y);
+                    let iv = rot.rotate(p.in_handle());
+                    let ov = rot.rotate(p.out_handle());
+                    p.in_vec = [iv.x, iv.y];
+                    p.out_vec = [ov.x, ov.y];
                 }
             }
             SketchShape::Rect { .. } => {}
@@ -340,6 +419,8 @@ impl SketchShape {
                 for p in points {
                     let q = map(p.pos());
                     (p.x, p.y) = (q.x, q.y);
+                    p.in_vec = [p.in_vec[0] * factor, p.in_vec[1] * factor];
+                    p.out_vec = [p.out_vec[0] * factor, p.out_vec[1] * factor];
                 }
             }
         }
@@ -362,10 +443,15 @@ impl SketchShape {
             _ => {
                 self.make_path();
                 if let SketchShape::Path { points, .. } = self {
+                    let flip_vec = |v: DVec2| dir * (2.0 * v.dot(dir)) - v;
                     for p in points {
                         let q = flip(p.pos());
+                        let iv = flip_vec(p.in_handle());
+                        let ov = flip_vec(p.out_handle());
                         // Отражение меняет направление обхода дуг.
                         (p.x, p.y, p.bulge) = (q.x, q.y, -p.bulge);
+                        p.in_vec = [iv.x, iv.y];
+                        p.out_vec = [ov.x, ov.y];
                     }
                 }
             }
@@ -442,6 +528,7 @@ impl SketchShape {
                         y: pos.y,
                         bulge: points[i].bulge,
                         construction: points[i].construction,
+                        ..Default::default()
                     });
                 }
                 // Сегмент, развернувшийся в обратную сторону, — признак того, что контур схлопнулся.
@@ -502,7 +589,14 @@ impl SketchShape {
                 // Дуга поворачивает в ту же сторону, что и контур в этом углу.
                 ((std::f64::consts::PI - angle) / 4.0).tan().copysign((-u1).perp_dot(u2))
             };
-            points[i] = PathPoint { id: 0, x: p1.x, y: p1.y, bulge, construction: points[i].construction };
+            points[i] = PathPoint {
+                id: 0,
+                x: p1.x,
+                y: p1.y,
+                bulge,
+                construction: points[i].construction,
+                ..Default::default()
+            };
             points.insert(i + 1, PathPoint::new(p2));
             Ok(())
         };
@@ -539,8 +633,13 @@ impl SketchShape {
                 out.push(first.pos());
                 let count = if *closed { points.len() } else { points.len() - 1 };
                 for i in 0..count {
-                    let next = points[(i + 1) % points.len()];
-                    segment_points(points[i].pos(), next.pos(), points[i].bulge, &mut out);
+                    let a = &points[i];
+                    let b = &points[(i + 1) % points.len()];
+                    if is_bezier_seg(a, b) {
+                        cubic_points(a.pos(), a.pos() + a.out_handle(), b.pos() + b.in_handle(), b.pos(), 24, &mut out);
+                    } else {
+                        segment_points(a.pos(), b.pos(), a.bulge, &mut out);
+                    }
                 }
                 out
             }
@@ -629,19 +728,53 @@ impl SketchShape {
                 if self.self_intersects() {
                     return Err("контур пересекает сам себя".into());
                 }
-                let edges: Vec<Edge> = (0..n)
-                    .map(|i| {
-                        let (a, b) = (points[i].pos(), points[(i + 1) % n].pos());
-                        if points[i].bulge == 0.0 {
-                            Edge::segment(plane.to_world(a), plane.to_world(b))
-                        } else {
-                            let mid = arc_mid(a, b, points[i].bulge);
-                            Edge::arc(plane.to_world(a), plane.to_world(mid), plane.to_world(b))
-                        }
-                    })
-                    .collect();
+                let edges = path_edges(points, true, plane)?;
                 Ok(Wire::from_edges(edges.iter()))
             }
         }
     }
+
+    /// Строит открытую или замкнутую проволоку траектории (`Wire`) из фигуры эскиза.
+    pub fn path_wire(&self, plane: &Plane) -> Result<Wire, String> {
+        match self {
+            SketchShape::Rect { .. } | SketchShape::Circle { .. } => self.wire(plane),
+            SketchShape::Path { points, closed } => {
+                if points.len() < 2 {
+                    return Err("в траектории должно быть хотя бы две точки".into());
+                }
+                let edges = path_edges(points, *closed, plane)?;
+                if edges.is_empty() {
+                    return Err("траектория имеет нулевую длину".into());
+                }
+                Ok(Wire::from_edges(edges.iter()))
+            }
+        }
+    }
+}
+
+/// Переводит сегменты `SketchShape::Path` (отрезки, дуги, кривые Безье) в 3D-рёбра OpenCascade.
+fn path_edges(points: &[PathPoint], closed: bool, plane: &Plane) -> Result<Vec<Edge>, String> {
+    let n = points.len();
+    let count = if closed { n } else { n.saturating_sub(1) };
+    let mut edges = Vec::with_capacity(count);
+    for i in 0..count {
+        let a_pt = &points[i];
+        let b_pt = &points[(i + 1) % n];
+        let (a, b) = (a_pt.pos(), b_pt.pos());
+        if (b - a).length() < MIN_SIZE {
+            return Err("в траектории есть сегмент нулевой длины".into());
+        }
+        let edge = if is_bezier_seg(a_pt, b_pt) {
+            let c1 = a + a_pt.out_handle();
+            let c2 = b + b_pt.in_handle();
+            Edge::bezier([a, c1, c2, b].map(|q| plane.to_world(q)))
+        } else if a_pt.bulge == 0.0 {
+            Edge::segment(plane.to_world(a), plane.to_world(b))
+        } else {
+            let mid = arc_mid(a, b, a_pt.bulge);
+            Edge::arc(plane.to_world(a), plane.to_world(mid), plane.to_world(b))
+        };
+        edges.push(edge);
+    }
+    Ok(edges)
 }

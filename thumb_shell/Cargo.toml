@@ -1,0 +1,11 @@
+[package]
+name = "mysolid3d_thumb"
+version = "0.2.0"
+edition = "2021"
+
+[lib]
+name = "mysolid3d_thumb"
+crate-type = ["cdylib"]
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

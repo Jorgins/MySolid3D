@@ -255,25 +255,8 @@ fn remap_dim_on_insert(dim: Dim, shape: usize, vertex: usize, old_n: usize) -> O
 }
 
 impl Sketch {
-    /// Удаляет фигуру вместе с её размерами и связями; ссылки остальных фигур остаются на своих местах.
-    pub fn remove_shape(&mut self, index: usize) {
-        if index >= self.shapes.len() {
-            return;
-        }
-        self.shapes.remove(index);
-        // Выбранные области остаются теми же, хотя номера фигур сдвинулись.
-        for (_, list) in &mut self.region_sel {
-            list.retain(|&i| i != index);
-            list.iter_mut().for_each(|i| *i -= usize::from(*i > index));
-        }
-        let shift = |s: usize| (s != index).then(|| if s > index { s - 1 } else { s });
-        let fix = |r: DimRef| match r {
-            DimRef::Origin => Some(r),
-            DimRef::Point(s, i) => shift(s).map(|s| DimRef::Point(s, i)),
-            DimRef::Segment(s, i) => shift(s).map(|s| DimRef::Segment(s, i)),
-            DimRef::Circle(s) => shift(s).map(DimRef::Circle),
-            DimRef::Ext(..) => Some(r),
-        };
+    /// Перестраивает все ссылки на элементы эскиза (размеры, замки, связи) через отображение `fix`.
+    fn remap_refs(&mut self, fix: impl Fn(DimRef) -> Option<DimRef>) {
         let fix_dim = |dim: Dim| match dim {
             Dim::Size(r) => fix(r).map(Dim::Size),
             Dim::Distance(a, b, mode) => Some(Dim::Distance(fix(a)?, fix(b)?, mode)),
@@ -296,7 +279,7 @@ impl Sketch {
             .filter_map(|(d, v)| fix_dim(*d).map(|nd| (nd, *v)))
             .collect();
         self.driven_dims = self.driven_dims.iter().copied().filter_map(fix_dim).collect();
-        self.locks = self.locks.iter().copied().filter_map(fix).collect();
+        self.locks = self.locks.iter().copied().filter_map(&fix).collect();
         self.relations = self
             .relations
             .iter()
@@ -308,6 +291,59 @@ impl Sketch {
                 })
             })
             .collect();
+    }
+
+    /// Отделяет замкнувшуюся внутри непрерывного контура `shape_idx` петлю (начиная с вершины `start_pt`)
+    /// в самостоятельную замкнутую фигуру, оставляя открытый хвост для дальнейшего рисования.
+    pub fn split_closed_loop(
+        &mut self,
+        shape_idx: usize,
+        start_pt: usize,
+        end_bulge: f64,
+        construction: bool,
+    ) -> Option<usize> {
+        let SketchShape::Path { points, closed } = self.shapes.get_mut(shape_idx)? else {
+            return None;
+        };
+        if *closed || start_pt == 0 || start_pt >= points.len() {
+            return None;
+        }
+        let mut loop_pts: Vec<PathPoint> = points.drain(start_pt..).collect();
+        if let Some(last) = loop_pts.last_mut() {
+            last.bulge = end_bulge;
+            last.construction = construction;
+        }
+        let join = loop_pts[0];
+        points.push(PathPoint { id: 0, x: join.x, y: join.y, bulge: 0.0, construction, ..Default::default() });
+        self.shapes.push(SketchShape::Path { points: loop_pts, closed: true });
+        let new_idx = self.shapes.len() - 1;
+        self.remap_refs(|r| match r {
+            DimRef::Point(s, i) if s == shape_idx && i > start_pt => Some(DimRef::Point(new_idx, i - start_pt)),
+            DimRef::Segment(s, i) if s == shape_idx && i >= start_pt => Some(DimRef::Segment(new_idx, i - start_pt)),
+            _ => Some(r),
+        });
+        Some(new_idx)
+    }
+
+    /// Удаляет фигуру вместе с её размерами и связями; ссылки остальных фигур остаются на своих местах.
+    pub fn remove_shape(&mut self, index: usize) {
+        if index >= self.shapes.len() {
+            return;
+        }
+        self.shapes.remove(index);
+        // Выбранные области остаются теми же, хотя номера фигур сдвинулись.
+        for (_, list) in &mut self.region_sel {
+            list.retain(|&i| i != index);
+            list.iter_mut().for_each(|i| *i -= usize::from(*i > index));
+        }
+        let shift = |s: usize| (s != index).then(|| if s > index { s - 1 } else { s });
+        self.remap_refs(|r| match r {
+            DimRef::Origin => Some(r),
+            DimRef::Point(s, i) => shift(s).map(|s| DimRef::Point(s, i)),
+            DimRef::Segment(s, i) => shift(s).map(|s| DimRef::Segment(s, i)),
+            DimRef::Circle(s) => shift(s).map(DimRef::Circle),
+            DimRef::Ext(..) => Some(r),
+        });
     }
 
     /// Скругляет или срезает только указанные углы фигуры `index`. Если хоть один угол не получается,
@@ -616,6 +652,51 @@ impl Sketch {
         best.map(|(_, r)| r)
     }
 
+    /// Ближайшая прямая (свой отрезок или отрезок более раннего эскиза) рядом с точкой `p`.
+    pub fn pick_line_ref(&self, p: DVec2, tol: f64) -> Option<DimRef> {
+        let mut best: Option<(f64, DimRef)> = None;
+        for (s, shape) in self.shapes.iter().enumerate() {
+            let mut i = 0;
+            while let Some((a, b, bulge)) = shape.segment(i) {
+                if bulge == 0.0 && (b - a).length() > 1e-9 {
+                    closer(&mut best, tol, segment_distance(a, b, p), DimRef::Segment(s, i));
+                }
+                i += 1;
+            }
+        }
+        for (&(a, s, i, seg), (q0, q1)) in &self.ext_cache {
+            if seg && (*q1 - *q0).length() > 1e-9 {
+                closer(&mut best, tol, segment_distance(*q0, *q1, p), DimRef::Ext(a, s, i, true));
+            }
+        }
+        best.map(|(_, r)| r)
+    }
+
+    /// Дуга рядом с точкой `p` (исключая концы дуги, чтобы вершины тянулись в первую очередь).
+    pub fn nearest_arc(&self, p: DVec2, tol: f64) -> Option<(usize, usize)> {
+        let mut best: Option<(f64, (usize, usize))> = None;
+        for (s, shape) in self.shapes.iter().enumerate() {
+            let mut i = 0;
+            while let Some((a, b, bulge)) = shape.segment(i) {
+                if bulge.abs() > 1e-9 && (p - a).length() >= tol && (p - b).length() >= tol {
+                    let mid_d = (p - arc_mid(a, b, bulge)).length();
+                    let mut pts = vec![a];
+                    segment_points(a, b, bulge, &mut pts);
+                    let curve_d = pts
+                        .windows(2)
+                        .map(|w| segment_distance(w[0], w[1], p))
+                        .fold(f64::INFINITY, f64::min);
+                    let d = (mid_d * 0.8).min(curve_d);
+                    if d < tol && best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, (s, i)));
+                    }
+                }
+                i += 1;
+            }
+        }
+        best.map(|(_, r)| r)
+    }
+
     /// Делает отрезок линией построения или возвращает его в контур.
     pub fn set_construction(&mut self, shape: usize, seg: usize, on: bool) -> Result<(), String> {
         let sh = self.shapes.get_mut(shape).ok_or(DIM_GONE)?;
@@ -747,6 +828,46 @@ impl Sketch {
     /// Совмещает две выбранные точки или ставит их на одну горизонталь или вертикаль,
     /// и запоминает постоянную взаимосвязь в эскизе.
     pub fn align(&mut self, a: Pick, b: Pick, relation: Relation) -> Result<(), String> {
+        if relation == Relation::Coincident {
+            let line_pt = |lp: Pick, pp: Pick| -> Option<(DimRef, DVec2, DVec2, Pick, DVec2)> {
+                let Pick::Ref(lr) = lp else { return None };
+                let Some(RefGeom::Line(p0, p1)) = self.ref_geom(lr) else { return None };
+                let pt = self.pick_pos(pp)?;
+                Some((lr, p0, p1, pp, pt))
+            };
+            if let Some(((lr, p0, p1, pp, pt), pt_is_a)) =
+                line_pt(a, b).map(|x| (x, false)).or_else(|| line_pt(b, a).map(|x| (x, true)))
+            {
+                let u = (p1 - p0).normalize_or_zero();
+                let proj = p0 + u * (pt - p0).dot(u);
+                let d = proj - pt;
+                let (pr, p_mid, fixed_p) = match pp {
+                    Pick::Ref(r) => (r, false, None),
+                    Pick::Mid(s, i) => (DimRef::Segment(s, i), true, None),
+                    Pick::Fixed(f) => (DimRef::Origin, false, Some(f)),
+                };
+                if d.length() >= 1e-12 {
+                    self.nudge(lr, pr, d, None)?;
+                }
+                let (ra, a_mid, fixed_a, rb, b_mid, fixed_b) = if pt_is_a {
+                    (pr, p_mid, fixed_p, lr, false, None)
+                } else {
+                    (lr, false, None, pr, p_mid, fixed_p)
+                };
+                let ra = self.keep_body_ref(ra);
+                let rb = self.keep_body_ref(rb);
+                self.push_unique_relation(StoredRelation {
+                    kind: relation,
+                    a: ra,
+                    b: rb,
+                    a_mid,
+                    b_mid,
+                    fixed_a,
+                    fixed_b,
+                });
+                return Ok(());
+            }
+        }
         let (Some(pa), Some(pb)) = (self.pick_pos(a), self.pick_pos(b)) else { return Err(DIM_GONE.into()) };
         let d = match relation {
             Relation::Coincident => pa - pb,
@@ -979,22 +1100,71 @@ impl Sketch {
         }
     }
 
+    /// Пара прямых `(a0..a1, b0..b1)` для углового размера `Dim::Angle(a, b)`.
+    /// Если `b == DimRef::Origin`, второй прямой считается горизонталь `+X` через начало `a`.
+    fn angle_lines(&self, a: DimRef, b: DimRef) -> Option<((DVec2, DVec2), (DVec2, DVec2))> {
+        let RefGeom::Line(p0, p1) = self.ref_geom(a)? else { return None };
+        if b == DimRef::Origin {
+            return Some(((p0, p1), (p0, p0 + DVec2::X)));
+        }
+        let RefGeom::Line(q0, q1) = self.ref_geom(b)? else { return None };
+        Some(((p0, p1), (q0, q1)))
+    }
+
     /// Угол поворота от отрезка `a` к отрезку `b` (радианы, со знаком).
     /// Если у отрезков есть общая вершина, оба считаются направленными от неё — получается угол при вершине.
+    /// Для `b == DimRef::Origin` возвращает угол между направлением `a` и осью `+X`.
     fn line_angle(&self, a: DimRef, b: DimRef) -> Option<f64> {
-        let (RefGeom::Line(p0, p1), RefGeom::Line(q0, q1)) = (self.ref_geom(a)?, self.ref_geom(b)?) else {
-            return None;
-        };
+        let ((p0, p1), (q0, q1)) = self.angle_lines(a, b)?;
         let (mut d, mut e) = (p1 - p0, q1 - q0);
-        let same = |u: DVec2, v: DVec2| (u - v).length() < 1e-9;
-        if same(p1, q0) {
-            d = -d;
-        } else if same(p0, q1) {
-            e = -e;
-        } else if same(p1, q1) {
-            (d, e) = (-d, -e);
+        if b != DimRef::Origin {
+            let same = |u: DVec2, v: DVec2| (u - v).length() < 1e-9;
+            if same(p1, q0) {
+                d = -d;
+            } else if same(p0, q1) {
+                e = -e;
+            } else if same(p1, q1) {
+                (d, e) = (-d, -e);
+            }
         }
         Some(d.perp_dot(e).atan2(d.dot(e)))
+    }
+
+    /// Переключает размер между линейным (длина/расстояние) и угловым в градусах, если это имеет смысл:
+    /// - два прямых отрезка <-> угол между ними (в том числе если они сейчас параллельны);
+    /// - длина прямого отрезка <-> угол наклона этого отрезка к горизонтали (`DimRef::Origin`).
+    pub fn toggle_angle_dim(&self, dim: &Dim) -> Option<Dim> {
+        match *dim {
+            Dim::Distance(a, b, _) => {
+                if matches!((self.ref_geom(a), self.ref_geom(b)), (Some(RefGeom::Line(..)), Some(RefGeom::Line(..)))) {
+                    return Some(Dim::Angle(a, b));
+                }
+                if let (DimRef::Point(s, i), DimRef::Point(s2, j)) = (a, b) {
+                    if s == s2 {
+                        let shape = self.shapes.get(s)?;
+                        let n = shape.points().len();
+                        if n >= 2 {
+                            let seg = if j == (i + 1) % n {
+                                Some(i)
+                            } else if i == (j + 1) % n {
+                                Some(j)
+                            } else {
+                                None
+                            };
+                            if let Some(seg) = seg {
+                                if shape.segment(seg).is_some_and(|(_, _, bulge)| bulge == 0.0) {
+                                    return Some(Dim::Angle(DimRef::Segment(s, seg), DimRef::Origin));
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            Dim::Angle(a, DimRef::Origin) => self.element_dim(a),
+            Dim::Angle(a, b) => self.distance_axis(a, b, DimMode::Aligned).map(|_| Dim::Distance(a, b, DimMode::Aligned)),
+            Dim::Size(_) => None,
+        }
     }
 
     /// Взаимосвязи, которые можно наложить на пару элементов (как их вернул `pair_dim`).
@@ -1130,14 +1300,254 @@ impl Sketch {
         res
     }
 
+    /// Два смежных в вершине `pt_ref` сегмента, ориентированные как «вход в вершину» и «выход из вершины»,
+    /// если в точке сходятся ровно 2 сегмента и хотя бы один из них — кривая (дуга).
+    /// Возвращает `(входной_сегмент, выходной_сегмент)` с `(DimRef, s, seg, вершина_в_конце_сегмента, другой_конец, bulge)`.
+    pub fn vertex_smooth_pair(&self, pt_ref: DimRef) -> Option<((DimRef, usize, usize, bool, DVec2, f64), (DimRef, usize, usize, bool, DVec2, f64))> {
+        let DimRef::Point(ps, pv) = pt_ref else { return None };
+        let RefGeom::Point(v) = self.ref_geom(pt_ref)? else { return None };
+        let mut inc: Vec<(DimRef, usize, usize, bool, DVec2, f64, bool)> = Vec::new();
+        for (si, shape) in self.shapes.iter().enumerate() {
+            let SketchShape::Path { points, closed } = shape else { continue };
+            let n = points.len();
+            if n < 2 {
+                continue;
+            }
+            let count = if *closed { n } else { n - 1 };
+            for i in 0..count {
+                let next = (i + 1) % n;
+                let (a, b, bulge) = (points[i].pos(), points[next].pos(), points[i].bulge);
+                if (b - a).length() < 1e-9 {
+                    continue;
+                }
+                let exact_start = si == ps && i == pv;
+                let exact_end = si == ps && next == pv;
+                if exact_end || (!exact_start && (b - v).length() < 1e-4) {
+                    inc.push((DimRef::Segment(si, i), si, i, true, a, bulge, exact_end));
+                } else if exact_start || (a - v).length() < 1e-4 {
+                    inc.push((DimRef::Segment(si, i), si, i, false, b, bulge, exact_start));
+                }
+            }
+        }
+        if inc.len() != 2 {
+            return None;
+        }
+        if inc[0].5.abs() <= 1e-9 && inc[1].5.abs() <= 1e-9 {
+            return None;
+        }
+        // Упорядочим так, чтобы при одном контуре вход шёл перед выходом.
+        let (first, second) = if inc[0].3 && !inc[1].3 {
+            (inc[0], inc[1])
+        } else if inc[1].3 && !inc[0].3 {
+            (inc[1], inc[0])
+        } else {
+            (inc[0], inc[1])
+        };
+        Some((
+            (first.0, first.1, first.2, first.3, first.4, first.5),
+            (second.0, second.1, second.2, second.3, second.4, second.5),
+        ))
+    }
+
+    /// Проверяет, являются ли два сегмента `ra` и `rb` смежными в общей вершине, возвращая пару для сопряжения.
+    fn shared_tangent_pair(
+        &self,
+        ra: DimRef,
+        rb: DimRef,
+    ) -> Option<(DVec2, (DimRef, usize, usize, bool, DVec2, f64), (DimRef, usize, usize, bool, DVec2, f64))> {
+        let (DimRef::Segment(sa, ia), DimRef::Segment(sb, ib)) = (ra, rb) else { return None };
+        let (a0, a1, ba) = self.shapes.get(sa)?.segment(ia)?;
+        let (b0, b1, bb) = self.shapes.get(sb)?.segment(ib)?;
+        if (a1 - a0).length() < 1e-9 || (b1 - b0).length() < 1e-9 || (ba.abs() <= 1e-9 && bb.abs() <= 1e-9) {
+            return None;
+        }
+        let na = self.shapes.get(sa)?.points().len();
+        let nb = self.shapes.get(sb)?.points().len();
+        let same_shape_joint = if sa == sb && na >= 2 {
+            if (ia + 1) % na == ib {
+                Some((a1, true, a0, false, b1))
+            } else if (ib + 1) % na == ia {
+                Some((b1, false, a1, true, b0))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = nb;
+        if let Some((v, a_end, oa, b_end, ob)) = same_shape_joint {
+            return Some((v, (ra, sa, ia, a_end, oa, ba), (rb, sb, ib, b_end, ob, bb)));
+        }
+        for (a_end, va, oa) in [(true, a1, a0), (false, a0, a1)] {
+            for (b_end, vb, ob) in [(false, b0, b1), (true, b1, b0)] {
+                if (va - vb).length() < 1e-4 {
+                    return Some(((va + vb) * 0.5, (ra, sa, ia, a_end, oa, ba), (rb, sb, ib, b_end, ob, bb)));
+                }
+            }
+        }
+        None
+    }
+
+    fn seg_tangent_in(v: DVec2, other: DVec2, at_end: bool, bulge: f64) -> DVec2 {
+        let chord = (v - other).normalize_or_zero();
+        let b = if at_end { bulge } else { -bulge };
+        DVec2::from_angle(2.0 * b.atan()).rotate(chord)
+    }
+
+    fn seg_tangent_out(v: DVec2, other: DVec2, at_end: bool, bulge: f64) -> DVec2 {
+        let chord = (other - v).normalize_or_zero();
+        let b = if at_end { -bulge } else { bulge };
+        DVec2::from_angle(-2.0 * b.atan()).rotate(chord)
+    }
+
+    fn bulge_for_in_tangent(v: DVec2, other: DVec2, at_end: bool, target_t: DVec2) -> Option<f64> {
+        let chord = (v - other).normalize_or_zero();
+        let delta = chord.perp_dot(target_t).atan2(chord.dot(target_t));
+        if delta.abs() > std::f64::consts::PI - 0.03 {
+            return None;
+        }
+        let b = (delta * 0.5).tan().clamp(-50.0, 50.0);
+        Some(if at_end { b } else { -b })
+    }
+
+    fn bulge_for_out_tangent(v: DVec2, other: DVec2, at_end: bool, target_t: DVec2) -> Option<f64> {
+        let chord = (other - v).normalize_or_zero();
+        let delta = target_t.perp_dot(chord).atan2(target_t.dot(chord));
+        if delta.abs() > std::f64::consts::PI - 0.03 {
+            return None;
+        }
+        let b = (delta * 0.5).tan().clamp(-50.0, 50.0);
+        Some(if at_end { -b } else { b })
+    }
+
+    fn is_curve_bulge_fixed(&self, r: DimRef) -> bool {
+        self.is_locked(r) || self.dims.iter().any(|d| *d == Dim::Size(r) && !self.is_driven(d))
+    }
+
+    /// Выполняет один шаг (или точное выравнивание) гладкого сопряжения для пары смежных сегментов в вершине `v`.
+    fn align_tangent_joint(
+        &mut self,
+        v: DVec2,
+        seg1: (DimRef, usize, usize, bool, DVec2, f64),
+        seg2: (DimRef, usize, usize, bool, DVec2, f64),
+    ) -> Result<(), String> {
+        let (r1, s1, i1, end1, o1, b1) = seg1;
+        let (r2, s2, i2, end2, o2, b2) = seg2;
+        let t1 = Self::seg_tangent_in(v, o1, end1, b1);
+        let t2 = Self::seg_tangent_out(v, o2, end2, b2);
+        let is_arc1 = b1.abs() > 1e-9;
+        let is_arc2 = b2.abs() > 1e-9;
+        let fix1 = !is_arc1 || self.is_curve_bulge_fixed(r1);
+        let fix2 = !is_arc2 || self.is_curve_bulge_fixed(r2);
+
+        let set_bulge = |sketch: &mut Sketch, s: usize, i: usize, nb: f64| {
+            if let Some(SketchShape::Path { points, .. }) = sketch.shapes.get_mut(s) {
+                if let Some(pt) = points.get_mut(i) {
+                    pt.bulge = nb;
+                }
+            }
+        };
+
+        let rotate_line_end = |sketch: &mut Sketch, s: usize, i: usize, at_end: bool, target_dir: DVec2| -> Result<(), String> {
+            let n = sketch.shapes.get(s).map_or(0, |sh| sh.points().len());
+            if n < 2 || i >= n {
+                return Err(DIM_GONE.into());
+            }
+            let other_pt = if at_end { i } else { (i + 1) % n };
+            if sketch.is_point_locked(s, other_pt) || sketch.is_locked(DimRef::Segment(s, i)) {
+                return Err("смежная линия зафиксирована — невозможно повернуть её для касания".into());
+            }
+            if let Some(SketchShape::Path { points, .. }) = sketch.shapes.get_mut(s) {
+                let len = (points[other_pt].pos() - v).length();
+                let np = v + target_dir * len;
+                points[other_pt].x = np.x;
+                points[other_pt].y = np.y;
+                Ok(())
+            } else {
+                Err("гладкое сопряжение поддерживается только для контура".into())
+            }
+        };
+
+        match (is_arc1, is_arc2, fix1, fix2) {
+            // Две свободные дуги: берём общую касательную посередине между t1 и t2.
+            (true, true, false, false) => {
+                let diff = t1.perp_dot(t2).atan2(t1.dot(t2));
+                let t_common = if diff.abs() > std::f64::consts::PI - 0.05 {
+                    let chord_ab = (o2 - o1).normalize_or_zero();
+                    if chord_ab.length_squared() > 1e-12 { chord_ab } else { DVec2::new(-t1.y, t1.x) }
+                } else {
+                    DVec2::from_angle(diff * 0.5).rotate(t1)
+                };
+                let nb1 = Self::bulge_for_in_tangent(v, o1, end1, t_common)
+                    .ok_or("невозможно плавно сопрячь первую дугу под этим углом")?;
+                let nb2 = Self::bulge_for_out_tangent(v, o2, end2, t_common)
+                    .ok_or("невозможно плавно сопрячь вторую дугу под этим углом")?;
+                set_bulge(self, s1, i1, nb1);
+                set_bulge(self, s2, i2, nb2);
+            }
+            // Меняем только дугу 2 под касательную сегмента 1.
+            (_, true, _, false) => {
+                let nb2 = Self::bulge_for_out_tangent(v, o2, end2, t1)
+                    .ok_or("невозможно сделать гладкое сопряжение под разворотом 180°")?;
+                set_bulge(self, s2, i2, nb2);
+            }
+            // Меняем только дугу 1 под касательную сегмента 2.
+            (true, _, false, _) => {
+                let nb1 = Self::bulge_for_in_tangent(v, o1, end1, t2)
+                    .ok_or("невозможно сделать гладкое сопряжение под разворотом 180°")?;
+                set_bulge(self, s1, i1, nb1);
+            }
+            // Зафиксирована дуга 1, сегмент 2 — прямая.
+            (true, false, _, _) => rotate_line_end(self, s2, i2, end2, t1)?,
+            // Зафиксирована дуга 2, сегмент 1 — прямая.
+            (false, true, _, _) => rotate_line_end(self, s1, i1, end1, -t2)?,
+            // Обе дуги зафиксированы.
+            (true, true, true, true) => {
+                return Err("обе кривые зафиксированы замком или размером радиуса".into());
+            }
+            (false, false, _, _) => {
+                return Err("для гладкого сопряжения нужна хотя бы одна кривая (дуга)".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Делает гладкое касательное сопряжение (G1) в вершине `pt_ref` между двумя смежными сегментами
+    /// и сохраняет постоянную связь `Relation::Tangent`.
+    pub fn smooth_vertex(&mut self, pt_ref: DimRef) -> Result<(), String> {
+        let Some((seg1, seg2)) = self.vertex_smooth_pair(pt_ref) else {
+            return Err("для гладкого сопряжения нужна вершина с 2 сегментами (хотя бы один — дуга)".into());
+        };
+        let RefGeom::Point(v) = self.ref_geom(pt_ref).ok_or(DIM_GONE)? else {
+            return Err(DIM_GONE.into());
+        };
+        self.align_tangent_joint(v, seg1, seg2)?;
+        self.push_unique_relation(StoredRelation {
+            kind: Relation::Tangent,
+            a: seg1.0,
+            b: seg2.0,
+            a_mid: false,
+            b_mid: false,
+            fixed_a: None,
+            fixed_b: None,
+        });
+        self.solve_relations(&[]);
+        Ok(())
+    }
+
     /// Поворачивает отрезок `moving` на `angle` относительно `fixed`. Отрезок другой фигуры
-    /// поворачивает её целиком (вокруг своей середины); внутри одного контура сдвигается один конец отрезка.
+    /// поворачивает её целиком (вокруг залоченного конца или своей середины); внутри одного контура
+    /// сдвигается один конец отрезка.
     fn rotate_ref(&mut self, moving: DimRef, fixed: DimRef, angle: f64) -> Result<(), String> {
         let DimRef::Segment(s, j) = moving else { return Err(DIM_GONE.into()) };
         let fixed_seg = match fixed {
             DimRef::Segment(fs, i) if fs == s => Some(i),
             _ => None,
         };
+        let n_pts = self.shapes.get(s).ok_or(DIM_GONE)?.points().len();
+        let next_j = if n_pts > 0 { (j + 1) % n_pts } else { 0 };
+        let lock_start = self.is_point_locked(s, j);
+        let lock_end = self.is_point_locked(s, next_j);
         let shape = self.shapes.get_mut(s).ok_or(DIM_GONE)?;
         let (q0, q1, _) = shape.segment(j).ok_or(DIM_GONE)?;
         if matches!(shape, SketchShape::Rect { .. }) {
@@ -1152,9 +1562,22 @@ impl Sketch {
         let turn = |p: &mut PathPoint, pivot: DVec2| {
             let q = pivot + rot.rotate(p.pos() - pivot);
             (p.x, p.y) = (q.x, q.y);
+            let iv = rot.rotate(DVec2::from(p.in_vec));
+            let ov = rot.rotate(DVec2::from(p.out_vec));
+            p.in_vec = [iv.x, iv.y];
+            p.out_vec = [ov.x, ov.y];
         };
         match fixed_seg {
-            None => points.iter_mut().for_each(|p| turn(p, (q0 + q1) * 0.5)),
+            None => {
+                let pivot = if lock_start {
+                    q0
+                } else if lock_end {
+                    q1
+                } else {
+                    (q0 + q1) * 0.5
+                };
+                points.iter_mut().for_each(|p| turn(p, pivot));
+            }
             Some(i) => {
                 let n = points.len();
                 let (next, anchors) = ((j + 1) % n, [i, (i + 1) % n]);
@@ -1209,18 +1632,19 @@ impl Sketch {
             }
             Dim::Size(_) => None,
             Dim::Distance(..) => self.dim_span(dim).map(|(a, b)| (a + b) * 0.5),
-            Dim::Angle(a, b) => match (self.ref_geom(a)?, self.ref_geom(b)?) {
-                (RefGeom::Line(p0, p1), RefGeom::Line(q0, q1)) => {
-                    let (d, e) = (p1 - p0, q1 - q0);
-                    let cross = d.perp_dot(e);
-                    if cross.abs() > 1e-9 {
-                        Some(p0 + d * ((q0 - p0).perp_dot(e) / cross))
-                    } else {
-                        Some((p0 + p1 + q0 + q1) * 0.25)
-                    }
+            Dim::Angle(a, b) => {
+                let ((p0, p1), (q0, q1)) = self.angle_lines(a, b)?;
+                if b == DimRef::Origin {
+                    return Some(p0);
                 }
-                _ => None,
-            },
+                let (d, e) = (p1 - p0, q1 - q0);
+                let cross = d.perp_dot(e);
+                if cross.abs() > 1e-9 {
+                    Some(p0 + d * ((q0 - p0).perp_dot(e) / cross))
+                } else {
+                    Some((p0 + p1 + q0 + q1) * 0.25)
+                }
+            }
         }
     }
 
@@ -1278,6 +1702,7 @@ impl Sketch {
 
     /// Задаёт размеру новое значение, меняя геометрию эскиза и поддерживая постоянные взаимосвязи.
     pub fn set_dim(&mut self, dim: &Dim, value: f64) -> Result<(), String> {
+        let mut arc_size_edit = false;
         match *dim {
             Dim::Size(r) => {
                 if value < MIN_SIZE {
@@ -1327,7 +1752,37 @@ impl Sketch {
                         let (a, b, bulge) = segment.ok_or(DIM_GONE)?;
                         let len = (b - a).length();
                         if bulge != 0.0 {
-                            points[i].bulge = bulge_for_radius(a, b, bulge, value)?;
+                            arc_size_edit = true;
+                            let end = (i + 1) % points.len();
+                            if len > 2.0 * value - 1e-6 {
+                                if end_locked == (true, true) {
+                                    points[i].bulge = bulge_for_radius(a, b, bulge, value)?;
+                                } else {
+                                    let target_chord = (value * 1.98).max(MIN_SIZE);
+                                    let shrink = len - target_chord;
+                                    let u = if len > 1e-9 { (b - a) / len } else { DVec2::X };
+                                    match end_locked {
+                                        (false, true) => shift_chain(points, *closed, &[i], &[end], u * shrink)?,
+                                        (true, false) => shift_chain(points, *closed, &[end], &[i], -u * shrink)?,
+                                        _ => {
+                                            let half = shrink * 0.5;
+                                            let r1 = shift_chain(points, *closed, &[i], &[end], u * half);
+                                            let r2 = shift_chain(points, *closed, &[end], &[i], -u * half);
+                                            match (r1, r2) {
+                                                (Ok(()), Ok(())) => {}
+                                                (Ok(()), Err(_)) => shift_chain(points, *closed, &[i], &[end], u * half)?,
+                                                (Err(_), Ok(())) => shift_chain(points, *closed, &[end], &[i], -u * half)?,
+                                                (Err(e), Err(_)) => return Err(e),
+                                            }
+                                        }
+                                    }
+                                    let na = points[i].pos();
+                                    let nb = points[end].pos();
+                                    points[i].bulge = bulge_for_radius(na, nb, bulge, value)?;
+                                }
+                            } else {
+                                points[i].bulge = bulge_for_radius(a, b, bulge, value)?;
+                            }
                         } else if len < 1e-9 {
                             return Err("у отрезка нулевой длины нет направления".into());
                         } else {
@@ -1363,7 +1818,7 @@ impl Sketch {
                     return Err("угол должен быть от 0 до 180°".into());
                 }
                 let angle = self.line_angle(a, b).ok_or(DIM_GONE)?;
-                let sign = if angle < 0.0 { -1.0 } else { 1.0 };
+                let sign = if angle < 0.0 || (angle == 0.0 && b == DimRef::Origin) { -1.0 } else { 1.0 };
                 let turn = sign * value.to_radians() - angle;
                 let fix_a = immovable(a) || self.is_ref_locked(a);
                 let fix_b = immovable(b) || self.is_ref_locked(b);
@@ -1375,12 +1830,20 @@ impl Sketch {
                 }
             }
         }
+        let temp_arc_target = arc_size_edit && !self.dims.contains(dim);
         if self.dims.contains(dim) {
             self.set_dim_target(*dim, value);
+        } else if temp_arc_target {
+            self.dim_targets.push((*dim, value));
         }
         // Фиксируем точки фигуры, чей размер только что изменили, чтобы связанные элементы
-        // подтягивались к ней, а не уводили её саму.
+        // подтягивались к ней, а не уводили её саму. Для дуги не пиним концы со связями
+        // (например, привязанные к линиям), чтобы решатель удержал их на линиях при новом радиусе.
         let mut pinned: Vec<(usize, usize)> = Vec::new();
+        let has_rel = |s: usize, pi: usize| {
+            let pr = DimRef::Point(s, pi);
+            self.relations.iter().any(|rel| rel.a == pr || rel.b == pr)
+        };
         let mut pin_shape = |r: DimRef| {
             let s = match r {
                 DimRef::Point(s, _) | DimRef::Segment(s, _) | DimRef::Circle(s) => s,
@@ -1388,6 +1851,9 @@ impl Sketch {
             };
             if let Some(sh) = self.shapes.get(s) {
                 for pi in 0..sh.points().len() {
+                    if arc_size_edit && has_rel(s, pi) {
+                        continue;
+                    }
                     pinned.push((s, pi));
                 }
             }
@@ -1400,6 +1866,9 @@ impl Sketch {
             }
         }
         self.solve_relations(&pinned);
+        if temp_arc_target {
+            self.dim_targets.retain(|(d, _)| d != dim);
+        }
         Ok(())
     }
 
@@ -1782,13 +2251,9 @@ impl Sketch {
                 }
                 Dim::Angle(a, b) => {
                     let Some(angle) = self.line_angle(a, b) else { continue };
-                    let sign = if angle < 0.0 { -1.0 } else { 1.0 };
+                    let sign = if angle < 0.0 || (angle == 0.0 && b == DimRef::Origin) { -1.0 } else { 1.0 };
                     let turn = sign * target.to_radians() - angle;
-                    let (Some(RefGeom::Line(a0, a1)), Some(RefGeom::Line(b0, b1))) =
-                        (self.ref_geom(a), self.ref_geom(b))
-                    else {
-                        continue;
-                    };
+                    let Some(((a0, a1), (b0, b1))) = self.angle_lines(a, b) else { continue };
                     let scale_len = (a1 - a0).length().min((b1 - b0).length()).max(1.0);
                     max_err = max_err.max(turn.abs() * scale_len);
                     if turn.abs() <= 1e-8 {
@@ -2041,6 +2506,22 @@ impl Sketch {
                     }
                 }
                 Relation::Tangent => {
+                    if let Some((v, seg1, seg2)) = self.shared_tangent_pair(rel.a, rel.b) {
+                        let t1 = Self::seg_tangent_in(v, seg1.4, seg1.3, seg1.5);
+                        let t2 = Self::seg_tangent_out(v, seg2.4, seg2.3, seg2.5);
+                        let ang_err = t1.perp_dot(t2).atan2(t1.dot(t2)).abs();
+                        if ang_err > 1e-9 {
+                            let _ = self.align_tangent_joint(v, seg1, seg2);
+                            if let Some((v2, s1n, s2n)) = self.shared_tangent_pair(rel.a, rel.b) {
+                                let t1n = Self::seg_tangent_in(v2, s1n.4, s1n.3, s1n.5);
+                                let t2n = Self::seg_tangent_out(v2, s2n.4, s2n.3, s2n.5);
+                                max_err = max_err.max(t1n.perp_dot(t2n).atan2(t1n.dot(t2n)).abs());
+                            } else {
+                                max_err = max_err.max(ang_err);
+                            }
+                        }
+                        continue;
+                    }
                     // Случай 1: отрезок и окружность/дуга.
                     let line_circle = match (self.ref_geom(rel.a), self.arc_or_circle(rel.b)) {
                         (Some(RefGeom::Line(l0, l1)), Some((c, r))) => Some((rel.a, l0, l1, rel.b, c, r)),
@@ -2187,7 +2668,11 @@ impl Sketch {
                 }
             }
             Relation::Tangent => {
-                if let Some((l0, l1, c, r)) = match (self.ref_geom(rel.a), self.arc_or_circle(rel.b)) {
+                if let Some((v, seg1, seg2)) = self.shared_tangent_pair(rel.a, rel.b) {
+                    let t1 = Self::seg_tangent_in(v, seg1.4, seg1.3, seg1.5);
+                    let t2 = Self::seg_tangent_out(v, seg2.4, seg2.3, seg2.5);
+                    t1.perp_dot(t2).atan2(t1.dot(t2)).abs()
+                } else if let Some((l0, l1, c, r)) = match (self.ref_geom(rel.a), self.arc_or_circle(rel.b)) {
                     (Some(RefGeom::Line(l0, l1)), Some((c, r))) => Some((l0, l1, c, r)),
                     _ => match (self.arc_or_circle(rel.a), self.ref_geom(rel.b)) {
                         (Some((c, r)), Some(RefGeom::Line(l0, l1))) => Some((l0, l1, c, r)),

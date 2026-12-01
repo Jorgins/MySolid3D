@@ -4,10 +4,13 @@ use super::{
     draw_shape, fmt_mm, paint_region_fill, point_in_quad, screen_segment_distance, swatch, App, Selection,
     BASE_PLANES, ERROR_COLOR, PALETTE, PLANE_NAMES, SELECT_COLOR, SKETCH_COLOR,
 };
-use crate::model::{DatumPlane, DimRef, FeatureKind, Material, Plane, SketchImage, SketchShape};
+use crate::model::{
+    DatumPlane, DimRef, ExtrudeStart, Feature, FeatureKind, Material, Plane, SketchImage, SketchShape,
+};
 use crate::render::{DrawParams, ImageItem};
 use crate::sketch::{
-    arc_center, arc_mid, shape_snap_points, SnapKind, SnapTargets, EXT_ARC_CENTER_BASE, EXT_MID_BASE, EXT_QUAD_BASE,
+    arc_center, arc_mid, segment_points, shape_snap_points, SnapKind, SnapTargets, EXT_ARC_CENTER_BASE,
+    EXT_MID_BASE, EXT_QUAD_BASE,
 };
 use eframe::egui::{self, Align2, Color32, FontId, Painter, PointerButton, Pos2, Rect, Stroke, Vec2};
 use eframe::egui_glow;
@@ -86,27 +89,54 @@ impl App {
         painter.add(egui::Shape::mesh(mesh));
     }
 
-    /// Пока выбрана бобышка или вырез, показываются и подсвечиваются ограниченные области эскиза.
+    /// Пока выбрана бобышка, вращение, спираль или вырез — показываем ограниченные области и ось операции.
     fn draw_regions(&self, painter: &Painter, rect: Rect, hover_pos: Option<Pos2>) {
         let Selection::Feature(id) = self.selection else { return };
-        let (sketch, rev_axis) = match self.part.feature(id).map(|f| &f.kind) {
-            Some(FeatureKind::Boss { sketch, .. } | FeatureKind::Cut { sketch, .. }) => (*sketch, None),
-            Some(FeatureKind::Revolve { sketch, axis, .. }) => (*sketch, Some(*axis)),
+        let (sketch, axis_3d, extrude_start) = match self.part.feature(id).map(|f| &f.kind) {
+            Some(FeatureKind::Boss { sketch, start, .. } | FeatureKind::Cut { sketch, start, .. }) => {
+                (*sketch, None, Some(*start))
+            }
+            Some(FeatureKind::Revolve { sketch, axis, .. }) => {
+                let ax = self
+                    .part
+                    .sketch(*sketch)
+                    .and_then(|sk| self.part.revolve_axis_3d(Some(id), sk, *axis).ok());
+                (*sketch, ax, None)
+            }
+            Some(FeatureKind::Helix { sketch, axis, .. }) => {
+                let ax = self
+                    .part
+                    .sketch(*sketch)
+                    .and_then(|sk| self.part.helix_axis_3d(Some(id), sk, *axis).ok())
+                    .map(|(o, d, _)| (o, d));
+                (*sketch, ax, None)
+            }
+            Some(FeatureKind::Sweep { sketch, path_sketch, path_shape, .. }) => {
+                if let Ok((psk, psh)) = self.part.sweep_path(Some(id), *path_sketch, *path_shape) {
+                    draw_shape(
+                        painter,
+                        &self.cam,
+                        rect,
+                        &psk.plane,
+                        psh,
+                        Stroke::new(3.0, Color32::from_rgb(255, 195, 70)),
+                    );
+                }
+                (*sketch, None, None)
+            }
             _ => return,
         };
         let Some(sk) = self.part.sketch(sketch) else { return };
-        if let Some(axis) = rev_axis {
-            if let Ok((o3, d3)) = sk.revolve_axis_3d(axis) {
-                let reach = self.mesh.bounds.map_or(40.0, |(lo, hi)| (hi - lo).length().max(25.0));
-                let a = self.cam.project(rect, o3 - d3 * reach);
-                let b = self.cam.project(rect, o3 + d3 * reach);
-                painter.extend(egui::Shape::dashed_line(
-                    &[a, b],
-                    Stroke::new(1.8, Color32::from_rgb(255, 195, 70)),
-                    8.0,
-                    5.0,
-                ));
-            }
+        if let Some((o3, d3)) = axis_3d {
+            let reach = self.mesh.bounds.map_or(40.0, |(lo, hi)| (hi - lo).length().max(25.0));
+            let a = self.cam.project(rect, o3 - d3 * reach);
+            let b = self.cam.project(rect, o3 + d3 * reach);
+            painter.extend(egui::Shape::dashed_line(
+                &[a, b],
+                Stroke::new(1.8, Color32::from_rgb(255, 195, 70)),
+                8.0,
+                5.0,
+            ));
         }
         let regs = sk.extract_regions();
         if regs.is_empty() {
@@ -119,11 +149,11 @@ impl App {
             let is_active = active.contains(&ri);
             let is_hovered = self.region_hover == Some(ri) || hovered_reg == Some(ri);
             let fill = if is_hovered {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 70)
+                Color32::from_rgba_unmultiplied(255, 225, 140, 110)
             } else if is_active {
-                Color32::from_rgba_unmultiplied(255, 185, 70, 55)
+                Color32::from_rgba_unmultiplied(255, 185, 70, 95)
             } else if regs.len() > 1 {
-                Color32::from_rgba_unmultiplied(120, 170, 255, 18)
+                Color32::from_rgba_unmultiplied(120, 170, 255, 22)
             } else {
                 Color32::TRANSPARENT
             };
@@ -146,6 +176,36 @@ impl App {
                 painter.add(egui::Shape::closed_line(outer_s, stroke));
             }
         }
+        // Если задано смещение стартовой плоскости (на размер или до вершины) — показываем сдвинутый контур и опорную вершину.
+        if let Some(start) = extrude_start {
+            let start_off = start.resolve_offset(&sk.plane).unwrap_or(0.0);
+            let teal = Color32::from_rgb(120, 225, 210);
+            if start_off.abs() > 1e-6 {
+                let shifted = sk.plane.shifted(start_off);
+                let dashed_stroke = Stroke::new(1.8, teal);
+                for &ri in &active {
+                    let Some(r) = regs.get(ri) else { continue };
+                    let pts: Vec<Pos2> =
+                        r.outer_poly.iter().map(|q| self.cam.project(rect, shifted.to_world(*q))).collect();
+                    if pts.len() >= 2 {
+                        painter.extend(egui::Shape::dashed_line(&pts, dashed_stroke, 7.0, 4.0));
+                    }
+                }
+            }
+            if let ExtrudeStart::Vertex(Some(pt)) = start {
+                let s_pt = self.cam.project(rect, pt);
+                let on_start = sk.plane.to_world(sk.plane.to_local(pt)) + sk.plane.normal() * start_off;
+                let s_on = self.cam.project(rect, on_start);
+                painter.extend(egui::Shape::dashed_line(
+                    &[s_pt, s_on],
+                    Stroke::new(1.4, teal.gamma_multiply(0.8)),
+                    5.0,
+                    4.0,
+                ));
+                painter.circle_filled(s_pt, 5.0, teal);
+                painter.circle_stroke(s_pt, 7.5, Stroke::new(1.5, Color32::WHITE));
+            }
+        }
     }
 
     /// Проверяет попадание клика по ограниченной области эскиза выбранной бобышки/выреза.
@@ -154,6 +214,8 @@ impl App {
         let Some(
             FeatureKind::Boss { sketch, .. }
             | FeatureKind::Revolve { sketch, .. }
+            | FeatureKind::Helix { sketch, .. }
+            | FeatureKind::Sweep { sketch, .. }
             | FeatureKind::Cut { sketch, .. },
         ) = self.part.feature(op_id).map(|f| &f.kind)
         else {
@@ -262,7 +324,7 @@ impl App {
         self.navigating = navigating;
         self.hover_face = None;
         self.hover_edge = None;
-        if self.sketch.is_none() && self.plane_create.is_none() {
+        if self.sketch.is_none() && self.plane_create.is_none() && self.pick_extrude_vertex.is_none() {
             if resp.secondary_clicked() {
                 self.datum_menu = match self.pick_datum_plane(rect, resp.interact_pointer_pos()) {
                     Some(Selection::Feature(pid)) => Some(pid),
@@ -300,11 +362,12 @@ impl App {
                     self.hover_face = hit.map(|(face, _)| face);
                 }
             }
+            let mut clicked_region = false;
             if resp.clicked() {
-                let handled_region = resp
+                clicked_region = resp
                     .interact_pointer_pos()
                     .is_some_and(|p| self.try_click_region(rect, p));
-                if !handled_region {
+                if !clicked_region {
                     let ctrl = ui.input(|i| i.modifiers.command);
                     self.selection = match (self.hover_edge, self.hover_face) {
                         (Some(e), _) => {
@@ -341,6 +404,17 @@ impl App {
                     };
                 }
             }
+            if resp.double_clicked() && !clicked_region && self.hover_edge.is_none() && self.hover_face.is_none() {
+                let picked = self
+                    .pick_datum_plane(rect, resp.interact_pointer_pos())
+                    .unwrap_or_else(|| self.pick_base_plane(rect, resp.interact_pointer_pos()));
+                if matches!(picked, Selection::Plane(_))
+                    || matches!(picked, Selection::Feature(pid) if self.part.datum_plane(pid).is_some())
+                {
+                    self.selection = picked;
+                    self.start_sketch();
+                }
+            }
         }
 
         // Тело — через OpenGL.
@@ -365,6 +439,10 @@ impl App {
             Selection::Edges(list) => list.clone(),
             _ => vec![],
         };
+        let feature_hl = match self.selection {
+            Selection::Feature(id) => self.part.feature_side_faces(id, &self.mesh).unwrap_or_default(),
+            _ => (Vec::new(), false),
+        };
         let mesh = self.mesh.clone();
         let renderer = self.renderer.clone();
         painter.add(egui::PaintCallback {
@@ -372,7 +450,7 @@ impl App {
             callback: Arc::new(egui_glow::CallbackFn::new(move |_info, painter| {
                 let gl = painter.gl();
                 let mut r = renderer.lock().unwrap();
-                r.sync_face_highlights(gl, hover_face, &selected_faces);
+                r.sync_face_highlights(gl, hover_face, &selected_faces, (&feature_hl.0, feature_hl.1));
                 r.sync_edge_highlights(gl, &mesh, hover_edge, &selected_edges);
                 r.paint(gl, &params);
             })),
@@ -426,6 +504,7 @@ impl App {
         }
         self.draw_axes(&painter, rect);
         self.plane_create_mode(ui, &resp, &painter, rect);
+        self.extrude_vertex_pick_mode(ui, &resp, &painter, rect);
         self.dim_edit_popup(ui);
         if self.sketch.is_some() && super::exit_button(ui, rect) {
             self.exit_sketch();
@@ -453,6 +532,16 @@ impl App {
         let part_mode = self.paint_part;
         let mut pick: Option<Option<[u8; 3]>> = None;
         let mut pick_material: Option<Material> = None;
+        let mut set_glow: Option<f32> = None;
+        let cur_glow = if part_mode {
+            self.part.glow
+        } else if let Some((pt, _)) = faces.first() {
+            self.part.face_glow(*pt)
+        } else {
+            self.part.glow
+        };
+        let mut glowing = cur_glow > 0.001;
+        let mut strength = if glowing { cur_glow } else { self.glow_strength };
         let mut first_swatch_x = 0.0f32;
         let mut mode = part_mode;
         egui::Area::new(egui::Id::unique("color_palette")).fixed_pos(rect.left_top() + Vec2::splat(8.0)).show(
@@ -507,18 +596,49 @@ impl App {
                             }
                         });
                     }
-                    ui.horizontal(|ui| {
+                    ui.set_max_width(540.0);
+                    ui.horizontal_wrapped(|ui| {
                         ui.weak("Материал:");
                         for m in Material::ALL {
                             let tip = match m {
                                 Material::Plastic => "Матовый пластик (по умолчанию)",
-                                Material::Metal => "Блестящий металл: цвет — оттенок металла",
-                                Material::Glass => "Прозрачное стекло: цвет — оттенок стекла",
+                                Material::Metal => "Шлифованный металл с направленной текстурой риски",
+                                Material::PolishedMetal => "Полированный зеркальный металл без текстуры",
+                                Material::Glass => "Прозрачное бесцветное/лёгкое стекло",
+                                Material::ColoredGlass => "Цветное тонированное полупрозрачное стекло — цвет из палитры",
                                 Material::Stone => "Матовый камень с крапом: цвет — оттенок камня",
+                                Material::Wood => "Дерево: волокна и годовые кольца с лёгким полуматовым лаком",
+                                Material::Paper => "Бумага: мягкая матовая поверхность без бликов",
+                                Material::Cardboard => "Картон: матовая волокнистая текстура и лёгкая гофрировка",
+                                Material::Porcelain => "Фарфор: плотная цветная основа с глянцевой глазурью",
+                                Material::Rubber => "Резина: глубокий матовый материал с микрозерном",
+                                Material::Leather => "Кожа: крупнозернистая фактура с мягким сатиновым блеском",
+                                Material::Fabric => "Ткань: плетёная фактура нитей с мягким бархатистым краем",
+                                Material::Fur => "Мех: пушистая текстура ворса с мягкой объёмной подсветкой",
+                                Material::Shagreen => "Шагрень: выраженная пупырчатая фактура порошкового покрытия",
                             };
-                            if ui.button(m.name()).on_hover_text(tip).clicked() {
+                            if ui
+                                .add(egui::Button::new(m.name()).selected(part_mode && self.part.material == m))
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
                                 pick_material = Some(m);
                             }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let cb = ui
+                            .checkbox(&mut glowing, "Светящийся цвет")
+                            .on_hover_text("Включает самосвечение выбранного цвета у детали или выделенных граней");
+                        let sl = ui.add_enabled(
+                            glowing,
+                            egui::Slider::new(&mut strength, 0.1..=3.0).step_by(0.05).text("Сила"),
+                        );
+                        if cb.changed() || sl.changed() {
+                            if strength >= 0.05 {
+                                self.glow_strength = strength;
+                            }
+                            set_glow = Some(if glowing { strength } else { 0.0 });
                         }
                     });
                     if !part_mode && faces.is_empty() {
@@ -528,7 +648,19 @@ impl App {
             },
         );
         self.paint_part = mode;
-        if let Some(material) = pick_material {
+        if let Some(g) = set_glow {
+            if part_mode {
+                self.part.paint_part_glow(g);
+            } else if faces.is_empty() {
+                self.status = "Сначала выберите грань (Ctrl+щелчок — несколько) или переключитесь на «Деталь»".into();
+            } else {
+                let own = ((g - self.part.glow).abs() > 1e-4).then_some(g);
+                for (point, normal) in faces {
+                    self.part.set_face_glow(point, normal, own);
+                }
+            }
+            self.colors_dirty = true;
+        } else if let Some(material) = pick_material {
             if part_mode {
                 self.part.paint_part_material(material);
             } else if faces.is_empty() {
@@ -648,6 +780,8 @@ impl App {
                 }
                 FeatureKind::Boss { sketch, .. }
                 | FeatureKind::Revolve { sketch, .. }
+                | FeatureKind::Helix { sketch, .. }
+                | FeatureKind::Sweep { sketch, .. }
                 | FeatureKind::Cut { sketch, .. } => {
                     if let Some(sketch) = self.part.sketch(*sketch) {
                         for shape in &sketch.shapes {
@@ -655,7 +789,10 @@ impl App {
                         }
                     }
                 }
-                FeatureKind::Sketch(_) | FeatureKind::Plane(_) => {}
+                FeatureKind::Sketch(_)
+                | FeatureKind::Plane(_)
+                | FeatureKind::Boolean { .. }
+                | FeatureKind::ImportBody { .. } => {}
             }
         }
     }
@@ -760,17 +897,8 @@ impl App {
     }
 
     /// Интерактивное создание вспомогательной плоскости по 3 точкам или по точке и прямой линии в 3D-виде.
-    fn plane_create_mode(&mut self, ui: &egui::Ui, resp: &egui::Response, painter: &Painter, rect: Rect) {
-        let Some(mut pc) = self.plane_create.take() else { return };
-        if self.sketch.is_some() {
-            return;
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.status.clear();
-            return;
-        }
-
-        // Собираем доступные 3D-точки и прямые линии (вершины тела, начало координат, вершины и отрезки эскизов).
+    /// Собирает доступные 3D-точки и прямые линии (вершины тела, начало координат, вершины и отрезки эскизов).
+    fn collect_3d_points_and_lines(&self) -> (Vec<DVec3>, Vec<(DVec3, DVec3)>) {
         let mut pts_3d: Vec<DVec3> = vec![DVec3::ZERO];
         let mut push_pt = |p: DVec3| {
             if !pts_3d.iter().any(|q| (*q - p).length() < 1e-4) {
@@ -805,6 +933,102 @@ impl App {
                 }
             }
         }
+        (pts_3d, lines_3d)
+    }
+
+    /// Выбор 3D-вершины для смещения стартовой плоскости у бобышки или выреза.
+    fn extrude_vertex_pick_mode(&mut self, ui: &egui::Ui, resp: &egui::Response, painter: &Painter, rect: Rect) {
+        let Some(fid) = self.pick_extrude_vertex else { return };
+        if self.sketch.is_some() || self.plane_create.is_some() || self.selection != Selection::Feature(fid) {
+            self.pick_extrude_vertex = None;
+            return;
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.pick_extrude_vertex = None;
+            return;
+        }
+
+        let sketch_plane = self
+            .part
+            .feature(fid)
+            .and_then(Feature::sketch_ref)
+            .and_then(|sk_id| self.part.sketch(sk_id).map(|s| s.plane));
+        let (pts_3d, _) = self.collect_3d_points_and_lines();
+        let proj = self.cam.projector(rect);
+        let pointer = resp.hover_pos().filter(|p| rect.contains(*p));
+        let hover_pt = pointer.and_then(|cur| {
+            pts_3d
+                .iter()
+                .copied()
+                .map(|p| (p, (proj.project(p) - cur).length()))
+                .filter(|(_, d)| *d < 10.0)
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map(|(p, _)| p)
+        });
+
+        for &p in &pts_3d {
+            let s = proj.project(p);
+            if rect.contains(s) {
+                painter.circle_filled(s, 3.2, Color32::from_rgba_unmultiplied(130, 225, 210, 180));
+            }
+        }
+        if let Some(p) = hover_pt {
+            let s = proj.project(p);
+            painter.circle_stroke(s, 7.5, Stroke::new(2.0, Color32::WHITE));
+            let off_txt = sketch_plane
+                .map(|pl| format!(" · смещение {} мм", fmt_mm((p - pl.origin).dot(pl.normal()))))
+                .unwrap_or_default();
+            let text = format!("({}; {}; {}){off_txt}", fmt_mm(p.x), fmt_mm(p.y), fmt_mm(p.z));
+            let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
+            let at = s + Vec2::new(12.0, -18.0);
+            painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(4.0), 4.0, Color32::from_black_alpha(195));
+            painter.galley(at, galley, Color32::WHITE);
+        }
+
+        if resp.clicked() {
+            if let Some(p) = hover_pt {
+                if let Some(f) = self.part.feature_mut(fid) {
+                    match &mut f.kind {
+                        FeatureKind::Boss { start, .. } | FeatureKind::Cut { start, .. } => {
+                            *start = ExtrudeStart::Vertex(Some(p));
+                            self.dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+                self.pick_extrude_vertex = None;
+                return;
+            }
+        }
+
+        let mut cancel = false;
+        egui::Area::new(egui::Id::unique("extrude_vertex_pick_panel"))
+            .fixed_pos(rect.center_top() + Vec2::new(-180.0, 10.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.strong("Выбор вершины для плоскости старта");
+                    ui.weak("Щёлкните по вершине тела, эскиза или началу координат.");
+                    if ui.button("Отмена (Esc)").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if cancel {
+            self.pick_extrude_vertex = None;
+        }
+    }
+
+    fn plane_create_mode(&mut self, ui: &egui::Ui, resp: &egui::Response, painter: &Painter, rect: Rect) {
+        let Some(mut pc) = self.plane_create.take() else { return };
+        if self.sketch.is_some() {
+            return;
+        }
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.status.clear();
+            return;
+        }
+
+        let (pts_3d, lines_3d) = self.collect_3d_points_and_lines();
 
         let proj = self.cam.projector(rect);
         let pointer = resp.hover_pos().filter(|p| rect.contains(*p));
@@ -931,23 +1155,78 @@ impl App {
         self.plane_create = Some(pc);
     }
 
-    /// Эскизы вне режима редактирования: показываем выбранный и ещё не использованные,
-    /// а во время правки эскиза показываем все остальные закрытые эскизы приглушённым цветом для привязки.
+    /// Эскизы вне режима редактирования: показываем выбранный чертёж (с рамкой плоскости и заливкой контуров),
+    /// исходный эскиз выбранной операции, неиспользованные эскизы, а во время правки — остальные для привязки.
     fn draw_sketches(&self, painter: &Painter, rect: Rect) {
         let editing = self.sketch.as_ref().map(|e| e.id);
+        let active_op_sketch = match self.selection {
+            Selection::Feature(id) => self.part.feature(id).and_then(Feature::sketch_ref),
+            _ => None,
+        };
+        let active_helix_axis_sketch = match self.selection {
+            Selection::Feature(id) => match self.part.feature(id).map(|f| &f.kind) {
+                Some(FeatureKind::Revolve {
+                    axis: crate::model::RevolveAxis::OtherSketchSegment(oid, _, _),
+                    ..
+                })
+                | Some(FeatureKind::Helix { axis: crate::model::HelixAxis::OtherSketchSegment(oid, _, _), .. }) => {
+                    Some(*oid)
+                }
+                Some(FeatureKind::Sweep { path_sketch, .. }) => Some(*path_sketch),
+                _ => None,
+            },
+            _ => None,
+        };
         for f in &self.part.features {
             let FeatureKind::Sketch(sketch) = &f.kind else { continue };
             if editing == Some(f.id) {
                 continue;
             }
             let selected = self.selection == Selection::Feature(f.id);
-            if editing.is_none() && !selected && self.part.is_sketch_used(f.id) {
+            let used_by_selected = active_op_sketch == Some(f.id) || active_helix_axis_sketch == Some(f.id);
+            if editing.is_none() && !selected && !used_by_selected && self.part.is_sketch_used(f.id) {
                 continue;
+            }
+            if selected {
+                let quad = self.base_plane_quad(rect, &sketch.plane);
+                painter.add(egui::Shape::convex_polygon(
+                    quad.to_vec(),
+                    Color32::from_rgba_unmultiplied(110, 195, 255, 22),
+                    Stroke::new(1.2, SKETCH_COLOR.gamma_multiply(0.55)),
+                ));
+                let ax_len = (self.base_plane_size() * 0.22).max(6.0);
+                let o = self.cam.project(rect, sketch.plane.origin);
+                let px = self.cam.project(rect, sketch.plane.origin + sketch.plane.x * ax_len);
+                let py = self.cam.project(rect, sketch.plane.origin + sketch.plane.y * ax_len);
+                painter.line_segment([o, px], Stroke::new(1.5, Color32::from_rgba_unmultiplied(235, 110, 100, 190)));
+                painter.line_segment([o, py], Stroke::new(1.5, Color32::from_rgba_unmultiplied(110, 215, 130, 190)));
+                for r in sketch.extract_regions().into_iter().filter(|r| r.depth % 2 == 0) {
+                    let outer_s: Vec<Pos2> =
+                        r.outer_poly.iter().map(|q| self.cam.project(rect, sketch.plane.to_world(*q))).collect();
+                    let holes_s: Vec<Vec<Pos2>> = r
+                        .hole_polys
+                        .iter()
+                        .map(|hp| hp.iter().map(|q| self.cam.project(rect, sketch.plane.to_world(*q))).collect())
+                        .collect();
+                    paint_region_fill(
+                        painter,
+                        &outer_s,
+                        &holes_s,
+                        Color32::from_rgba_unmultiplied(255, 185, 70, 80),
+                        Stroke::NONE,
+                    );
+                }
+                let backing = Stroke::new(4.6, Color32::from_rgba_unmultiplied(12, 16, 24, 190));
+                for s in &sketch.shapes {
+                    draw_shape(painter, &self.cam, rect, &sketch.plane, s, backing);
+                }
             }
             let stroke = if editing.is_some() {
                 Stroke::new(1.25, Color32::from_rgba_unmultiplied(120, 175, 225, 120))
             } else if selected {
-                Stroke::new(2.0, SELECT_COLOR)
+                Stroke::new(2.6, SELECT_COLOR)
+            } else if used_by_selected {
+                Stroke::new(1.8, SELECT_COLOR.gamma_multiply(0.60))
             } else {
                 Stroke::new(1.5, SKETCH_COLOR.gamma_multiply(0.8))
             };
@@ -1057,11 +1336,16 @@ impl App {
                             DimRef::Ext(feature.id, s, EXT_QUAD_BASE + qi, false),
                         ));
                     }
-                } else {
-                    out.lines.push(shape.outline().into_iter().map(local).collect());
                 }
                 let mut seg = 0;
                 while let Some((a, b, bulge)) = shape.segment(seg) {
+                    if bulge.abs() <= 1e-9 {
+                        out.ext_lines.push((local(a), local(b), DimRef::Ext(feature.id, s, seg, true)));
+                    } else if !is_circle {
+                        let mut pts = vec![a];
+                        segment_points(a, b, bulge, &mut pts);
+                        out.lines.push(pts.into_iter().map(local).collect());
+                    }
                     let mid = if bulge == 0.0 { (a + b) * 0.5 } else { arc_mid(a, b, bulge) };
                     out.ext_points.push((
                         local(mid),

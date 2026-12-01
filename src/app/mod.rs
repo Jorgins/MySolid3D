@@ -3,8 +3,8 @@
 use crate::cad_worker::{CadUpdate, CadWorker};
 use crate::camera::Camera;
 use crate::model::{
-    segment_points, FeatureKind, Part, PathPoint, Pick, Plane, RenderMesh, Sketch, SketchShape, SketchSupport,
-    TreeItem,
+    BooleanOp, FeatureKind, HelixAxis, HelixMode, Part, PathPoint, Pick, Plane, RenderMesh, RevolveAxis, Sketch,
+    SketchShape, SketchSupport, TreeItem, MIN_SIZE,
 };
 use crate::render::{RenderMode, Renderer};
 use eframe::egui::{self, Align, Color32, Layout, Painter, Pos2, Rect, Stroke, Vec2};
@@ -26,9 +26,10 @@ const ERROR_COLOR: Color32 = Color32::from_rgb(240, 100, 90);
 const SKETCH_COLOR: Color32 = Color32::from_rgb(120, 190, 255);
 const SELECT_COLOR: Color32 = Color32::from_rgb(255, 185, 70);
 /// Цвета для раскраски детали и граней.
-const PALETTE: [[u8; 3]; 10] = [
+const PALETTE: [[u8; 3]; 11] = [
     [179, 189, 204],
     [240, 240, 240],
+    [16, 18, 22],
     [70, 74, 82],
     [214, 72, 62],
     [236, 142, 52],
@@ -57,13 +58,15 @@ fn regions_ui(
     rows: &[(usize, String, bool)],
     toggle: &mut Option<usize>,
     reset: &mut bool,
+    set_all: &mut Option<bool>,
     hover: &mut Option<usize>,
+    always_show: bool,
 ) {
-    if rows.len() < 2 {
+    if rows.is_empty() || (!always_show && rows.len() < 2) {
         return;
     }
     ui.add_space(4.0);
-    ui.strong("Области эскиза");
+    ui.strong("Контуры / области");
     for (shape, label, on) in rows {
         let mut value = *on;
         let resp = ui.checkbox(&mut value, label.as_str());
@@ -74,9 +77,19 @@ fn regions_ui(
             *hover = Some(*shape);
         }
     }
-    ui.weak("Вложенная фигура внутри выбранной — отверстие.");
-    if ui.small_button("Области по умолчанию").clicked() {
-        *reset = true;
+    if rows.len() >= 2 {
+        ui.weak("Вложенные области без галочки становятся отверстиями; пересекающиеся можно выбирать по частям.");
+        ui.horizontal(|ui| {
+            if ui.small_button("Все").clicked() {
+                *set_all = Some(true);
+            }
+            if ui.small_button("Снять все").clicked() {
+                *set_all = Some(false);
+            }
+            if ui.small_button("По умолч.").clicked() {
+                *reset = true;
+            }
+        });
     }
 }
 
@@ -114,16 +127,24 @@ macro_rules! icons {
 }
 
 icons!(
-    arc, chamfer, circle, copy, corner_chamfer, corner_fillet, delete, dimension, extrude_boss, extrude_cut,
-    fillet, fit_view, line, materials, mirror, new_file, offset, open_file, pattern_circle, pattern_grid, rect,
-    redo, rotate, save_as, save_file, scale, select, sketch, solid_view, undo, view_front, view_iso, view_right, view_top,
-    wireframe, zoom_in, zoom_out,
+    arc, arc_center, bezier, bool_intersect, bool_subtract, bool_union, chamfer, circle, copy, corner_chamfer,
+    corner_fillet, datum_plane, delete, dimension, extrude_boss, extrude_cut, fillet, fit_view, helix, image_bg, import_svg,
+    line, materials, mirror, new_file, offset, open_file, pattern_circle, pattern_grid, rect, redo, regions,
+    revolve_boss, rotate, save_as, save_file, scale, select, sketch, solid_view, sweep, trim, undo, view_front, view_iso,
+    view_right, view_top, wireframe, zoom_in, zoom_out,
 );
 
 /// Кнопка только с иконкой; что она делает — в подсказке при наведении.
 fn tool_button(ui: &mut egui::Ui, icon: &egui::TextureHandle, tip: &str, selected: bool) -> bool {
     let image = egui::Image::from_texture(icon).fit_to_exact_size(Vec2::splat(24.0));
     ui.add(egui::Button::image(image).selected(selected)).on_hover_text(tip).clicked()
+}
+
+/// Кнопка с иконкой и текстом (для боковой панели свойств); `true` — по ней щёлкнули.
+fn icon_text_button(ui: &mut egui::Ui, icon: &egui::TextureHandle, text: &str, tip: &str) -> bool {
+    let image = egui::Image::from_texture(icon).fit_to_exact_size(Vec2::splat(18.0));
+    let resp = ui.add(egui::Button::image_and_text(image, text));
+    if tip.is_empty() { resp.clicked() } else { resp.on_hover_text(tip).clicked() }
 }
 
 /// Квадратик цвета в палитре; `true` — по нему щёлкнули.
@@ -149,41 +170,6 @@ fn palette_button(ui: &mut egui::Ui, selected: bool) -> bool {
     p.circle_filled(c + Vec2::new(-4.5, 3.0), 2.5, Color32::from_rgb(75, 195, 110));
     p.circle_filled(c + Vec2::new(4.0, 3.5), 2.5, Color32::from_rgb(70, 145, 240));
     p.circle_filled(c + Vec2::new(0.0, 6.0), 1.8, Color32::from_gray(45));
-    resp.clicked()
-}
-
-/// Кнопка «Бобышка-Вращать» в верхней панели инструментов; `true` — по ней щёлкнули.
-fn revolve_button(ui: &mut egui::Ui) -> bool {
-    let btn = egui::Button::new("").min_size(Vec2::splat(30.0));
-    let resp = ui
-        .add(btn)
-        .on_hover_text("Бобышка-вращать: построить тело вращением замкнутого контура эскиза вокруг оси");
-    let c = resp.rect.center();
-    let p = ui.painter();
-    let teal = Color32::from_rgb(130, 205, 250);
-    let gold = Color32::from_rgb(255, 195, 70);
-    // Осевая линия посередине.
-    p.line_segment([c + Vec2::new(0.0, -11.0), c + Vec2::new(0.0, 11.0)], Stroke::new(1.3, gold));
-    // Контур тела вращения (верхний/нижний эллипсы + боковые образующие).
-    p.line(
-        vec![
-            c + Vec2::new(-7.5, -6.5),
-            c + Vec2::new(7.5, -6.5),
-            c + Vec2::new(9.0, 6.5),
-            c + Vec2::new(-9.0, 6.5),
-            c + Vec2::new(-7.5, -6.5),
-        ],
-        Stroke::new(1.4, teal),
-    );
-    // Стрелка кругового вращения внизу.
-    p.line(
-        vec![
-            c + Vec2::new(-5.0, 9.0),
-            c + Vec2::new(0.0, 10.5),
-            c + Vec2::new(5.5, 8.5),
-        ],
-        Stroke::new(1.3, Color32::WHITE),
-    );
     resp.clicked()
 }
 
@@ -391,6 +377,8 @@ pub struct App {
     region_hover: Option<usize>,
     /// Режим создания вспомогательной плоскости по 3 точкам или по точке и линии.
     plane_create: Option<PlaneCreate>,
+    /// Режим выбора 3D-вершины для смещения плоскости старта у бобышки/выреза (`feature_id`).
+    pick_extrude_vertex: Option<u64>,
     /// Области, предвыбранные на чертеже внутри эскиза до нажатия «Бобышка»/«Вырез».
     sketch_pre_regions: Option<(u64, Vec<DVec2>)>,
     /// История для отмены и повтора: состояния детали до каждого изменения.
@@ -400,8 +388,11 @@ pub struct App {
     base: Part,
     base_hash: u64,
     /// Идёт фоновое перестроение модели.
+    /// Идёт фоновый пересчёт модели; при `build_clean` по его завершении база истории обновится сама.
     building: bool,
-    /// Деталь только что загружена: пока строится, вид подгоняется под неё.
+    /// Текст текущего шага пересчёта для индикатора вверху окна.
+    build_label: String,
+    /// Пока строится открытая деталь, подгоняем камеру.
     fit_while_building: bool,
     /// Перед перестроением деталь совпадала с историей (уточнение рёбер/плоскостей — не правка).
     build_clean: bool,
@@ -415,6 +406,8 @@ pub struct App {
     show_palette: bool,
     /// Раскрыта ли раскладушка с переходными цветами.
     palette_open: bool,
+    /// Запомненная сила свечения при включении «Светящегося цвета».
+    glow_strength: f32,
     /// Файл, в который сохраняется деталь (Ctrl+S), и хэш её состояния в момент сохранения.
     file: Option<PathBuf>,
     saved_hash: u64,
@@ -449,9 +442,9 @@ fn draw_shape(painter: &Painter, cam: &Camera, rect: Rect, plane: &Plane, s: &Sk
     }
     // Линии построения рисуются штрихами, остальные сегменты — сплошными.
     let mut i = 0;
-    while let Some((a, b, bulge)) = s.segment(i) {
+    while let Some((a, _b, _bulge)) = s.segment(i) {
         let mut pts = vec![a];
-        segment_points(a, b, bulge, &mut pts);
+        s.segment_outline(i, &mut pts);
         let line: Vec<Pos2> = pts.into_iter().map(screen).collect();
         if s.segment_construction(i) {
             painter.extend(egui::Shape::dashed_line(&line, Stroke::new(stroke.width * 0.75, stroke.color), 8.0, 5.0));
@@ -552,6 +545,7 @@ pub(super) fn paint_region_fill(
     }
     let mut guard = indices.len() * indices.len() + 16;
     let mut cursor = 0usize;
+    let mut min_cross = 1e-4_f32;
     while indices.len() >= 3 && guard > 0 {
         guard -= 1;
         let len = indices.len();
@@ -559,7 +553,7 @@ pub(super) fn paint_region_fill(
         let i1 = indices[(cursor + 1) % len];
         let i2 = indices[(cursor + 2) % len];
         let (a, b, c) = (poly[i0], poly[i1], poly[i2]);
-        let is_ear = cross(a, b, c) > 1e-4
+        let is_ear = cross(a, b, c) > min_cross
             && !indices.iter().any(|&k| k != i0 && k != i1 && k != i2 && in_tri(poly[k], a, b, c));
         if is_ear {
             mesh.add_triangle(i0 as u32, i1 as u32, i2 as u32);
@@ -568,8 +562,12 @@ pub(super) fn paint_region_fill(
                 break;
             }
             cursor %= indices.len();
+            min_cross = 1e-4;
         } else {
             cursor = (cursor + 1) % len;
+            if cursor == 0 && min_cross > 0.0 {
+                min_cross = -1e-6;
+            }
         }
     }
     if !mesh.indices.is_empty() {
@@ -640,6 +638,7 @@ impl App {
             image_tex: Default::default(),
             region_hover: None,
             plane_create: None,
+            pick_extrude_vertex: None,
             sketch_pre_regions: None,
             gl_images_key: String::new(),
             decoded_images: Default::default(),
@@ -651,6 +650,7 @@ impl App {
             base: Part::default(),
             base_hash: 0,
             building: false,
+            build_label: String::new(),
             fit_while_building: false,
             build_clean: false,
             paint_part: true,
@@ -659,6 +659,7 @@ impl App {
             allow_close: false,
             show_palette: false,
             palette_open: false,
+            glow_strength: 1.0,
             file: None,
             saved_hash: 0,
             title: String::new(),
@@ -671,6 +672,7 @@ impl App {
             journal: journal::Journal::new(),
         };
         app.reset_history();
+        let _ = crate::win_assoc::ensure_registered(false);
         // Файл детали можно передать аргументом командной строки (в т.ч. «Открыть с помощью»).
         // Ключ `--api` (или `--api=порт`) включает сервер для нейросетей.
         let mut api_on = false;
@@ -704,6 +706,9 @@ impl App {
         }
         self.dirty = false;
         self.building = true;
+        if self.build_label.is_empty() {
+            self.build_label = "Пересчёт…".into();
+        }
         self.cad_gen = self.cad_gen.wrapping_add(1);
         self.cad.request_rebuild(self.cad_gen, self.part.clone(), stop);
     }
@@ -755,7 +760,9 @@ impl App {
         }
         match u.pending {
             Some((i, name)) => {
-                self.status = format!("Построение: {name} ({} из {})", i + 1, self.part.features.len());
+                let info = format!("{name} ({}/{})", i + 1, self.part.features.len());
+                self.status = format!("Построение: {info}");
+                self.build_label = info;
                 self.building = true;
                 if self.fit_while_building {
                     self.need_fit = true;
@@ -766,6 +773,7 @@ impl App {
                     self.status.clear();
                     self.building = false;
                 }
+                self.build_label.clear();
                 self.fit_while_building = false;
                 if self.build_clean {
                     self.commit_base();
@@ -795,6 +803,7 @@ impl App {
         }
         self.dirty = false;
         self.building = false;
+        self.build_label.clear();
     }
 
     fn upload_colors(&mut self, frame: &eframe::Frame) {
@@ -913,6 +922,7 @@ impl App {
             }
         };
         self.plane_create = None;
+        self.pick_extrude_vertex = None;
         let id = self.part.add("Эскиз", FeatureKind::Sketch(Sketch::with_support(plane, support)));
         self.enter_sketch(id);
     }
@@ -920,6 +930,7 @@ impl App {
     fn enter_sketch(&mut self, id: u64) {
         let Some(plane) = self.part.sketch(id).map(|s| s.plane) else { return };
         self.plane_create = None;
+        self.pick_extrude_vertex = None;
         self.cam.look_at_plane(&plane);
         let mut edit = SketchEdit::new(id);
         if let Some((sid, anchors)) = &self.sketch_pre_regions {
@@ -1003,25 +1014,464 @@ impl App {
         let id = if cut {
             self.part.add(
                 "Вырез-Вытянуть",
-                FeatureKind::Cut { sketch, depth: self.last_depth, through_all: false, flip: false },
+                FeatureKind::Cut {
+                    sketch,
+                    depth: self.last_depth,
+                    through_all: false,
+                    flip: false,
+                    both: false,
+                    through_all2: false,
+                    depth2: self.last_depth,
+                    start: crate::model::ExtrudeStart::SketchPlane,
+                },
             )
         } else {
-            self.part.add("Бобышка-Вытянуть", FeatureKind::Boss { sketch, depth: self.last_depth, flip: false })
+            self.part.add(
+                "Бобышка-Вытянуть",
+                FeatureKind::Boss {
+                    sketch,
+                    depth: self.last_depth,
+                    flip: false,
+                    both: false,
+                    depth2: self.last_depth,
+                    separate: false,
+                    start: crate::model::ExtrudeStart::SketchPlane,
+                },
+            )
         };
         self.finish_sketch_feature(id, sketch);
     }
 
     fn add_revolve(&mut self) {
-        let Some(sketch) = self.pick_sketch_for_feature() else { return };
-        let axis = self
+        if self.sketch.is_some() {
+            self.exit_sketch();
+        }
+        let has_closed = |sk: &Sketch| !sk.extract_regions().is_empty() || sk.shapes.iter().any(|s| s.is_closed());
+        let first_line_of = |sk: &Sketch, constr_only: bool| -> Option<(usize, usize)> {
+            for (si, sh) in sk.shapes.iter().enumerate() {
+                let mut seg = 0;
+                while let Some((a, b, bulge)) = sh.segment(seg) {
+                    if bulge.abs() <= 1e-6
+                        && (b - a).length() >= MIN_SIZE
+                        && (!constr_only || sh.segment_construction(seg))
+                    {
+                        return Some((si, seg));
+                    }
+                    seg += 1;
+                }
+            }
+            None
+        };
+        let sel_id = match self.selection {
+            Selection::Feature(id) => Some(id),
+            _ => None,
+        };
+        let sketches: Vec<(u64, &Sketch)> = self
             .part
-            .sketch(sketch)
-            .map_or(crate::model::RevolveAxis::SketchY, |s| s.default_revolve_axis());
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FeatureKind::Sketch(s) => Some((f.id, s)),
+                _ => None,
+            })
+            .collect();
+        let sketch = sel_id
+            .filter(|&id| sketches.iter().any(|&(sid, s)| sid == id && has_closed(s)))
+            .or_else(|| {
+                self.checked
+                    .iter()
+                    .copied()
+                    .find(|&id| sketches.iter().any(|&(sid, s)| sid == id && has_closed(s)))
+            })
+            .or_else(|| {
+                sketches
+                    .iter()
+                    .rev()
+                    .find(|&&(id, s)| !self.part.is_sketch_used(id) && has_closed(s))
+                    .map(|&(id, _)| id)
+            })
+            .or_else(|| sketches.iter().rev().find(|&&(_, s)| has_closed(s)).map(|&(id, _)| id))
+            .or_else(|| self.pick_sketch_for_feature());
+        let Some(sketch) = sketch else {
+            self.status = "Сначала создайте эскиз с контуром вращения".into();
+            return;
+        };
+
+        let sk = self.part.sketch(sketch).unwrap();
+        let axis = if let Some((si, seg)) = first_line_of(sk, true) {
+            RevolveAxis::Segment(si, seg)
+        } else {
+            let other_line = sel_id
+                .filter(|&id| id != sketch)
+                .and_then(|id| {
+                    self.part
+                        .sketch(id)
+                        .and_then(|s| first_line_of(s, true).or_else(|| first_line_of(s, false)))
+                        .map(|(si, sg)| (id, si, sg))
+                })
+                .or_else(|| {
+                    self.checked.iter().copied().filter(|&id| id != sketch).find_map(|id| {
+                        self.part
+                            .sketch(id)
+                            .and_then(|s| first_line_of(s, true).or_else(|| first_line_of(s, false)))
+                            .map(|(si, sg)| (id, si, sg))
+                    })
+                });
+            if let Some((oid, si, sg)) = other_line {
+                RevolveAxis::OtherSketchSegment(oid, si, sg)
+            } else {
+                sk.default_revolve_axis()
+            }
+        };
         let id = self.part.add(
             "Бобышка-Вращать",
-            FeatureKind::Revolve { sketch, angle: 360.0, axis, flip: false },
+            FeatureKind::Revolve { sketch, angle: 360.0, axis, flip: false, separate: false },
         );
         self.finish_sketch_feature(id, sketch);
+    }
+
+    fn add_helix(&mut self) {
+        if self.sketch.is_some() {
+            self.exit_sketch();
+        }
+        let has_circle = |sk: &Sketch| sk.shapes.iter().any(|s| matches!(s, SketchShape::Circle { .. }));
+        let has_closed = |sk: &Sketch| !sk.extract_regions().is_empty() || sk.shapes.iter().any(|s| s.is_closed());
+        let first_line_of = |sk: &Sketch| -> Option<(usize, usize)> {
+            let mut fallback = None;
+            for (si, sh) in sk.shapes.iter().enumerate() {
+                let mut seg = 0;
+                while let Some((a, b, bulge)) = sh.segment(seg) {
+                    if bulge.abs() <= 1e-6 && (b - a).length() >= MIN_SIZE {
+                        if sh.is_construction() {
+                            return Some((si, seg));
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((si, seg));
+                        }
+                    }
+                    seg += 1;
+                }
+            }
+            fallback
+        };
+
+        let sel_id = match self.selection {
+            Selection::Feature(id) => Some(id),
+            _ => None,
+        };
+        let sketches: Vec<(u64, &Sketch)> = self
+            .part
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FeatureKind::Sketch(s) => Some((f.id, s)),
+                _ => None,
+            })
+            .collect();
+        if sketches.is_empty() {
+            self.status = "Сначала создайте эскиз с окружностью (и эскиз с осью спирали)".into();
+            return;
+        }
+
+        // Выбираем эскиз с окружностью/профилем (учитывая выделение, галочки и неиспользованные эскизы).
+        let sketch_id = sel_id
+            .filter(|&id| sketches.iter().any(|&(sid, s)| sid == id && has_closed(s)))
+            .or_else(|| {
+                self.checked
+                    .iter()
+                    .copied()
+                    .find(|&id| sketches.iter().any(|&(sid, s)| sid == id && has_circle(s)))
+            })
+            .or_else(|| {
+                self.checked
+                    .iter()
+                    .copied()
+                    .find(|&id| sketches.iter().any(|&(sid, s)| sid == id && has_closed(s)))
+            })
+            .or_else(|| {
+                sketches
+                    .iter()
+                    .rev()
+                    .find(|&&(id, s)| !self.part.is_sketch_used(id) && has_circle(s))
+                    .map(|&(id, _)| id)
+            })
+            .or_else(|| sketches.iter().rev().find(|&&(_, s)| has_circle(s)).map(|&(id, _)| id))
+            .or_else(|| sketches.iter().rev().find(|&&(_, s)| has_closed(s)).map(|&(id, _)| id))
+            .unwrap_or_else(|| sketches.last().unwrap().0);
+
+        let sk = self.part.sketch(sketch_id).unwrap();
+        // Ищем ось: сперва прямой отрезок на другом эскизе (приоритет отмеченному/выделенному/неиспользованному).
+        let other_axis = sel_id
+            .filter(|&id| id != sketch_id)
+            .and_then(|id| self.part.sketch(id).and_then(first_line_of).map(|(si, sg)| (id, si, sg)))
+            .or_else(|| {
+                self.checked
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != sketch_id)
+                    .find_map(|id| self.part.sketch(id).and_then(first_line_of).map(|(si, sg)| (id, si, sg)))
+            })
+            .or_else(|| {
+                sketches
+                    .iter()
+                    .rev()
+                    .filter(|&&(id, _)| id != sketch_id && !self.part.is_sketch_used(id))
+                    .find_map(|&(id, s)| first_line_of(s).map(|(si, sg)| (id, si, sg)))
+            })
+            .or_else(|| {
+                sketches
+                    .iter()
+                    .rev()
+                    .filter(|&&(id, _)| id != sketch_id)
+                    .find_map(|&(id, s)| first_line_of(s).map(|(si, sg)| (id, si, sg)))
+            });
+
+        let axis = if let Some((oid, si, sg)) = other_axis {
+            HelixAxis::OtherSketchSegment(oid, si, sg)
+        } else if let Some((si, sg)) = first_line_of(sk) {
+            HelixAxis::Segment(si, sg)
+        } else if sk.plane.normal().z.abs() > 0.9 {
+            HelixAxis::GlobalZ
+        } else {
+            HelixAxis::SketchY
+        };
+
+        let (axis_origin, axis_dir, axis_len) = self
+            .part
+            .helix_axis_3d(None, sk, axis)
+            .unwrap_or((sk.plane.origin, sk.plane.y, 40.0));
+        let circle = sk.shapes.iter().find_map(|s| match *s {
+            SketchShape::Circle { cx, cy, r } => Some((DVec2::new(cx, cy), r)),
+            _ => None,
+        });
+        let (mode, section_diameter, pitch, turns) = if let Some((c2, r)) = circle {
+            let c3 = sk.plane.to_world(c2);
+            let proj = axis_origin + axis_dir * (c3 - axis_origin).dot(axis_dir);
+            if (c3 - proj).length() <= r * 1.05 {
+                let d = (r * 0.25).clamp(1.0, 5.0);
+                let p = (d * 2.5).max(8.0);
+                let t = (axis_len / p).clamp(2.0, 12.0).round().max(2.0);
+                (HelixMode::OnCircle, d, p, t)
+            } else {
+                (HelixMode::Profile, 3.0, 8.0, 3.0)
+            }
+        } else {
+            (HelixMode::Profile, 3.0, 8.0, 3.0)
+        };
+
+        let id = self.part.add(
+            "Спираль",
+            FeatureKind::Helix {
+                sketch: sketch_id,
+                axis,
+                mode,
+                pitch,
+                turns,
+                section_diameter,
+                flip: false,
+                left_hand: false,
+                cut: false,
+                separate: false,
+            },
+        );
+        self.finish_sketch_feature(id, sketch_id);
+    }
+
+    fn add_sweep(&mut self) {
+        if self.sketch.is_some() {
+            self.exit_sketch();
+        }
+        let has_closed = |sk: &Sketch| !sk.extract_regions().is_empty() || sk.shapes.iter().any(|s| s.is_closed());
+        let first_path_of = |sk: &Sketch, allow_closed: bool| -> Option<usize> {
+            // Сначала ищем незамкнутую не-вспомогательную траекторию, затем любую не-вспомогательную.
+            sk.shapes
+                .iter()
+                .position(|s| !s.is_construction() && !s.is_closed())
+                .or_else(|| {
+                    if allow_closed {
+                        sk.shapes.iter().position(|s| !s.is_construction())
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| sk.shapes.iter().position(|s| !s.is_closed()))
+        };
+        let sel_id = match self.selection {
+            Selection::Feature(id) => Some(id),
+            _ => None,
+        };
+        let sketches: Vec<(u64, &Sketch)> = self
+            .part
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FeatureKind::Sketch(s) => Some((f.id, s)),
+                _ => None,
+            })
+            .collect();
+        if sketches.is_empty() {
+            self.status = "Сначала создайте эскиз профиля и эскиз траектории".into();
+            return;
+        }
+        // Выбираем эскиз с замкнутым профилем.
+        let sketch_id = sel_id
+            .filter(|&id| sketches.iter().any(|&(sid, s)| sid == id && has_closed(s)))
+            .or_else(|| {
+                self.checked
+                    .iter()
+                    .copied()
+                    .find(|&id| sketches.iter().any(|&(sid, s)| sid == id && has_closed(s)))
+            })
+            .or_else(|| {
+                sketches
+                    .iter()
+                    .rev()
+                    .find(|&&(id, s)| !self.part.is_sketch_used(id) && has_closed(s))
+                    .map(|&(id, _)| id)
+            })
+            .or_else(|| sketches.iter().rev().find(|&&(_, s)| has_closed(s)).map(|&(id, _)| id))
+            .unwrap_or_else(|| sketches.last().unwrap().0);
+
+        // Ищем траекторию: в первую очередь на другом эскизе (предпочитая открытый путь).
+        let other_path = sel_id
+            .filter(|&id| id != sketch_id)
+            .and_then(|id| self.part.sketch(id).and_then(|s| first_path_of(s, true)).map(|si| (id, si)))
+            .or_else(|| {
+                self.checked
+                    .iter()
+                    .copied()
+                    .filter(|&id| id != sketch_id)
+                    .find_map(|id| self.part.sketch(id).and_then(|s| first_path_of(s, true)).map(|si| (id, si)))
+            })
+            .or_else(|| {
+                sketches
+                    .iter()
+                    .rev()
+                    .filter(|&&(id, _)| id != sketch_id)
+                    .find_map(|&(id, s)| first_path_of(s, false).map(|si| (id, si)))
+            })
+            .or_else(|| {
+                sketches
+                    .iter()
+                    .rev()
+                    .filter(|&&(id, _)| id != sketch_id && !self.part.is_sketch_used(id))
+                    .find_map(|&(id, s)| first_path_of(s, true).map(|si| (id, si)))
+            })
+            .or_else(|| {
+                sketches
+                    .iter()
+                    .rev()
+                    .filter(|&&(id, _)| id != sketch_id)
+                    .find_map(|&(id, s)| first_path_of(s, true).map(|si| (id, si)))
+            });
+
+        let Some((path_sketch, path_shape)) = other_path.or_else(|| {
+            let sk = self.part.sketch(sketch_id)?;
+            first_path_of(sk, false).map(|si| (sketch_id, si))
+        }) else {
+            self.status = "Не найдена траектория: нарисуйте кривую/отрезок/контур на другом эскизе".into();
+            return;
+        };
+
+        let id = self.part.add(
+            "По траектории",
+            FeatureKind::Sweep {
+                sketch: sketch_id,
+                path_sketch,
+                path_shape,
+                frenet: false,
+                cut: false,
+                separate: false,
+            },
+        );
+        self.finish_sketch_feature(id, sketch_id);
+    }
+
+    fn add_boolean(&mut self, op: BooleanOp) {
+        let bodies = self.part.available_bodies(None);
+        let checked_bodies: Vec<Option<u64>> = self
+            .checked
+            .iter()
+            .filter_map(|&cid| bodies.iter().find(|(bid, _)| *bid == Some(cid)).map(|(bid, _)| *bid))
+            .collect();
+
+        let (target, tool): (Option<u64>, Option<u64>) = if checked_bodies.len() >= 2 {
+            (checked_bodies[0], checked_bodies[1])
+        } else if checked_bodies.len() == 1 {
+            let one = checked_bodies[0].unwrap();
+            if bodies.iter().any(|(b, _)| b.is_none()) {
+                (None, Some(one))
+            } else if let Some((other, _)) = bodies.iter().find(|(b, _)| *b != Some(one) && b.is_some()) {
+                (*other, Some(one))
+            } else {
+                (None, None)
+            }
+        } else if let Selection::Feature(sel) = self.selection {
+            if bodies.iter().any(|(b, _)| *b == Some(sel)) && bodies.len() >= 2 {
+                let first = bodies.iter().find(|(b, _)| *b != Some(sel)).unwrap().0;
+                (first, Some(sel))
+            } else if matches!(self.part.feature(sel).map(|f| &f.kind), Some(FeatureKind::Sketch(_)))
+                && !bodies.is_empty()
+            {
+                (bodies[0].0, Some(sel))
+            } else if bodies.len() >= 2 {
+                (bodies[0].0, bodies[1].0)
+            } else {
+                (None, None)
+            }
+        } else if bodies.len() >= 2 {
+            (bodies[0].0, bodies[1].0)
+        } else {
+            (None, None)
+        };
+
+        let Some(tool_id) = tool else {
+            self.status = "Для булевой операции нужно два тела: включите «Как отдельное тело» у бобышки/вращения или добавьте объект через Файл → Добавить объект из .ms3d…".into();
+            return;
+        };
+        let id = self.part.add(
+            op.label(),
+            FeatureKind::Boolean { op, target, tool: tool_id, separate: false },
+        );
+        self.checked.clear();
+        self.selection = Selection::Feature(id);
+        self.status.clear();
+        self.dirty = true;
+    }
+
+    fn import_part_object(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("Деталь MySolid3D", &["ms3d"]).pick_file() else {
+            return;
+        };
+        let result = std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|json| serde_json::from_str::<Part>(&json).map_err(|e| e.to_string()));
+        match result {
+            Ok(mut part) => {
+                part.thumbnail_png = None;
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Объект")
+                    .to_string();
+                let id = self.part.add(
+                    &name,
+                    FeatureKind::ImportBody {
+                        part: Box::new(part),
+                        offset: [0.0; 3],
+                        rotate_deg: [0.0; 3],
+                    },
+                );
+                self.selection = Selection::Feature(id);
+                self.need_fit = true;
+                self.dirty = true;
+                self.status = format!("Добавлен объект: {name} (можно сместить в свойствах или объединить булевой операцией)");
+            }
+            Err(e) => {
+                self.status = format!("Не удалось импортировать {}: {e}", path.display());
+            }
+        }
     }
 
     /// Скругление или фаска на выбранных рёбрах; для выбранных граней — на всех их рёбрах.
@@ -1063,6 +1513,7 @@ impl App {
         self.sketch = None;
         self.dim_edit = None;
         self.plane_create = None;
+        self.pick_extrude_vertex = None;
         self.sketch_pre_regions = None;
         self.checked.clear();
         self.rename = None;
@@ -1114,6 +1565,7 @@ impl App {
     }
 
     fn write_to(&mut self, path: &Path) {
+        self.part.thumbnail_png = crate::thumb::render_thumbnail_base64(&self.mesh, &self.part);
         let result = serde_json::to_string_pretty(&self.part)
             .map_err(|e| e.to_string())
             .and_then(|json| std::fs::write(path, json).map_err(|e| e.to_string()));
@@ -1175,12 +1627,13 @@ impl App {
         }
     }
 
-    fn export(&mut self, step: bool) {
+    fn export(&mut self, format: crate::export::ExportFormat) {
         if !self.has_body {
             self.status = "Нет тела для экспорта".into();
             return;
         }
-        let (name, ext) = if step { ("STEP", "step") } else { ("STL", "stl") };
+        let ext = format.ext();
+        let name = format.filter_name();
         let dir = self
             .file
             .as_ref()
@@ -1199,7 +1652,7 @@ impl App {
             return;
         };
         let stop = self.sketch.as_ref().map(|e| e.id);
-        let result = self.cad.export(self.part.clone(), stop, path.to_string_lossy().into_owned(), step);
+        let result = self.cad.export(self.part.clone(), stop, path.to_string_lossy().into_owned(), format);
         self.status = match result {
             Ok(()) => format!("Экспортировано: {}", path.display()),
             Err(e) => format!("Ошибка экспорта: {e}"),
@@ -1349,5 +1802,34 @@ mod tests {
         std::fs::write(tmp.join("деталь-6.ms3d"), b"").unwrap();
         assert_eq!(next_part_file_name(&[tmp.clone()], &[], "ms3d"), "Деталь-7.ms3d");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn arc_center_tracks_both_directions() {
+        use crate::model::SketchShape;
+        use crate::sketch::arc_mid;
+
+        let mut edit = super::sketch_ui::SketchEdit::new(1);
+        edit.arc_sweep = Some((0.0, 0.0));
+
+        // Ведём от 0° по часовой стрелке (-20° -> -120° -> -210°).
+        for ang in [-20.0, -120.0, -210.0] {
+            edit.update_arc_sweep(ang);
+            assert!(!edit.arc_ccw, "при угле {ang}° дуга должна идти по часовой стрелке");
+        }
+        let cw_shape = SketchShape::arc_from_center(glam::DVec2::ZERO, 10.0, 0.0, -210.0, edit.arc_ccw).unwrap();
+        let (a, b, bulge) = cw_shape.segment(0).unwrap();
+        assert!(bulge < 0.0);
+        assert!(arc_mid(a, b, bulge).y < 0.0, "дуга по часовой от 0° до -210° проходит снизу");
+
+        // Возвращаемся через 0° и ведём в другую сторону (+45°).
+        for ang in [-100.0, -20.0, 45.0] {
+            edit.update_arc_sweep(ang);
+        }
+        assert!(edit.arc_ccw, "после прохода через 0° к +45° дуга должна идти против часовой");
+        let ccw_shape = SketchShape::arc_from_center(glam::DVec2::ZERO, 10.0, 0.0, 45.0, edit.arc_ccw).unwrap();
+        let (a, b, bulge) = ccw_shape.segment(0).unwrap();
+        assert!(bulge > 0.0);
+        assert!(arc_mid(a, b, bulge).y > 0.0, "дуга против часовой от 0° до +45° проходит сверху");
     }
 }

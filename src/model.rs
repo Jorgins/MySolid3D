@@ -1,16 +1,16 @@
-//! Параметрическая модель детали: дерево построения и его пересчёт в тело.
+﻿//! Параметрическая модель детали: дерево построения и его пересчёт в тело.
 
 pub use crate::mesh::RenderMesh;
 use crate::mesh::{polyline_dir, polyline_distance, polyline_mid};
 pub use crate::sketch::{
-    arc_center, arc_mid, bulge_through, segment_points, BodyRef, Dim, DimMode, DimRef, PathPoint, Pick, Plane,
-    Relation, RevolveAxis, Sketch, SketchImage, SketchShape, SketchSupport, BODY, BODY_CANDIDATE,
-    EXT_ARC_CENTER_BASE, EXT_MID_BASE, EXT_QUAD_BASE, MIN_SIZE,
+    arc_center, arc_mid, bulge_through, segment_points, BodyRef, Dim, DimMode, DimRef, HelixAxis, HelixMode,
+    PathPoint, Pick, Plane, Relation, RevolveAxis, Sketch, SketchImage, SketchShape, SketchSupport, BODY,
+    BODY_CANDIDATE, EXT_ARC_CENTER_BASE, EXT_MID_BASE, EXT_QUAD_BASE, MIN_SIZE,
 };
 use glam::{DVec2, DVec3};
-use opencascade::primitives::{Edge, Shape};
+use opencascade::primitives::{Compound, Edge, Shape};
 use serde::{Deserialize, Serialize};
-use std::collections::hash_map::DefaultHasher;
+use std::collections::{hash_map::DefaultHasher, BTreeMap};
 use std::hash::Hasher;
 use std::io::Write;
 use std::rc::Rc;
@@ -118,16 +118,149 @@ impl DatumPlane {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BooleanOp {
+    Union,
+    Subtract,
+    Intersect,
+}
+
+impl BooleanOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Union => "Сложение",
+            Self::Subtract => "Вычитание",
+            Self::Intersect => "Пересечение",
+        }
+    }
+}
+
+/// От какой плоскости начинается вытягивание бобышки или выреза.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum ExtrudeStart {
+    /// От плоскости эскиза (без смещения).
+    #[default]
+    SketchPlane,
+    /// От плоскости, смещённой на заданный размер вдоль нормали эскиза (мм).
+    Offset(f64),
+    /// От плоскости, параллельной эскизу и проходящей через указанную 3D-вершину.
+    Vertex(Option<DVec3>),
+}
+
+impl ExtrudeStart {
+    /// Смещение плоскости старта вдоль нормали `plane` (мм).
+    pub fn resolve_offset(self, plane: &Plane) -> Result<f64, String> {
+        match self {
+            Self::SketchPlane => Ok(0.0),
+            Self::Offset(d) => {
+                if !d.is_finite() {
+                    return Err("смещение плоскости должно быть конечным числом".into());
+                }
+                Ok(d)
+            }
+            Self::Vertex(Some(pt)) => Ok((pt - plane.origin).dot(plane.normal())),
+            Self::Vertex(None) => Err("укажите вершину, от которой строится вытягивание".into()),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SketchPlane => "Плоскость эскиза",
+            Self::Offset(_) => "Смещение",
+            Self::Vertex(_) => "До вершины",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FeatureKind {
     Plane(DatumPlane),
     Sketch(Sketch),
-    Boss { sketch: u64, depth: f64, flip: bool },
-    Revolve { sketch: u64, angle: f64, axis: RevolveAxis, flip: bool },
-    Cut { sketch: u64, depth: f64, through_all: bool, flip: bool },
+    Boss {
+        sketch: u64,
+        depth: f64,
+        flip: bool,
+        #[serde(default)]
+        both: bool,
+        #[serde(default)]
+        depth2: f64,
+        #[serde(default)]
+        separate: bool,
+        #[serde(default)]
+        start: ExtrudeStart,
+    },
+    Revolve {
+        sketch: u64,
+        angle: f64,
+        axis: RevolveAxis,
+        flip: bool,
+        #[serde(default)]
+        separate: bool,
+    },
+    /// Спираль по окружности или профилю вдоль оси (в том числе заданной на другом эскизе).
+    Helix {
+        sketch: u64,
+        axis: HelixAxis,
+        #[serde(default)]
+        mode: HelixMode,
+        pitch: f64,
+        turns: f64,
+        section_diameter: f64,
+        flip: bool,
+        #[serde(default)]
+        left_hand: bool,
+        #[serde(default)]
+        cut: bool,
+        #[serde(default)]
+        separate: bool,
+    },
+    /// Протяжка замкнутого контура эскиза вдоль траектории (отрезки/дуги/Безье из другого или того же эскиза).
+    Sweep {
+        sketch: u64,
+        path_sketch: u64,
+        path_shape: usize,
+        #[serde(default)]
+        frenet: bool,
+        #[serde(default)]
+        cut: bool,
+        #[serde(default)]
+        separate: bool,
+    },
+    Cut {
+        sketch: u64,
+        depth: f64,
+        through_all: bool,
+        flip: bool,
+        #[serde(default)]
+        both: bool,
+        #[serde(default)]
+        through_all2: bool,
+        #[serde(default)]
+        depth2: f64,
+        #[serde(default)]
+        start: ExtrudeStart,
+    },
     /// Рёбра запоминаются точками на них (серединами) в момент выбора.
     Fillet { edges: Vec<DVec3>, radius: f64 },
     Chamfer { edges: Vec<DVec3>, distance: f64 },
+    /// Булева операция над объектами (телами): сложение, вычитание или пересечение.
+    Boolean {
+        op: BooleanOp,
+        /// `None` — основное тело (до операции), `Some(id)` — отдельное тело в дереве.
+        target: Option<u64>,
+        /// Второе тело (ID отдельного тела или эскиз, вытягиваемый насквозь).
+        tool: u64,
+        #[serde(default)]
+        separate: bool,
+    },
+    /// Импортированное из .ms3d тело как отдельный объект (со смещением и поворотом).
+    ImportBody {
+        part: Box<Part>,
+        #[serde(default)]
+        offset: [f64; 3],
+        #[serde(default)]
+        rotate_deg: [f64; 3],
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,6 +280,8 @@ struct Cached {
     /// элементы не менялись, результат можно взять готовым.
     key: u64,
     result: Result<Option<Rc<Shape>>, String>,
+    main_body: Option<Rc<Shape>>,
+    bodies: Vec<(u64, Rc<Shape>)>,
     /// Сетка тела после этого элемента — строится при первом показе.
     mesh: Option<Arc<RenderMesh>>,
 }
@@ -173,6 +308,8 @@ impl Feature {
         match self.kind {
             FeatureKind::Boss { sketch, .. }
             | FeatureKind::Revolve { sketch, .. }
+            | FeatureKind::Helix { sketch, .. }
+            | FeatureKind::Sweep { sketch, .. }
             | FeatureKind::Cut { sketch, .. } => Some(sketch),
             _ => None,
         }
@@ -192,17 +329,55 @@ pub enum Material {
     Metal,
     Glass,
     Stone,
+    Wood,
+    Paper,
+    Cardboard,
+    Porcelain,
+    Rubber,
+    Leather,
+    ColoredGlass,
+    PolishedMetal,
+    Fabric,
+    Fur,
+    Shagreen,
 }
 
 impl Material {
-    pub const ALL: [Material; 4] = [Material::Plastic, Material::Metal, Material::Glass, Material::Stone];
+    pub const ALL: [Material; 15] = [
+        Material::Plastic,
+        Material::Metal,
+        Material::PolishedMetal,
+        Material::Glass,
+        Material::ColoredGlass,
+        Material::Stone,
+        Material::Wood,
+        Material::Paper,
+        Material::Cardboard,
+        Material::Porcelain,
+        Material::Rubber,
+        Material::Leather,
+        Material::Fabric,
+        Material::Fur,
+        Material::Shagreen,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Material::Plastic => "Пластик",
-            Material::Metal => "Металл",
+            Material::Metal => "Металл (текстура)",
             Material::Glass => "Стекло",
             Material::Stone => "Камень",
+            Material::Wood => "Дерево",
+            Material::Paper => "Бумага",
+            Material::Cardboard => "Картон",
+            Material::Porcelain => "Фарфор",
+            Material::Rubber => "Резина",
+            Material::Leather => "Кожа",
+            Material::ColoredGlass => "Цветное стекло",
+            Material::PolishedMetal => "Полированный металл",
+            Material::Fabric => "Ткань",
+            Material::Fur => "Мех",
+            Material::Shagreen => "Шагрень",
         }
     }
 
@@ -213,6 +388,17 @@ impl Material {
             Material::Metal => 1.0,
             Material::Glass => 2.0,
             Material::Stone => 3.0,
+            Material::Wood => 4.0,
+            Material::Paper => 5.0,
+            Material::Cardboard => 6.0,
+            Material::Porcelain => 7.0,
+            Material::Rubber => 8.0,
+            Material::Leather => 9.0,
+            Material::ColoredGlass => 10.0,
+            Material::PolishedMetal => 11.0,
+            Material::Fabric => 12.0,
+            Material::Fur => 13.0,
+            Material::Shagreen => 14.0,
         }
     }
 }
@@ -229,6 +415,15 @@ pub struct FaceColor {
     /// `None` — материал детали.
     #[serde(default)]
     pub material: Option<Material>,
+    /// `None` — свечение как у детали; `Some(v)` — собственная сила свечения грани (0 = выключено).
+    #[serde(default)]
+    pub glow: Option<f32>,
+}
+
+impl FaceColor {
+    fn has_any(&self) -> bool {
+        self.color.is_some() || self.material.is_some() || self.glow.is_some()
+    }
 }
 
 /// Группа элементов в дереве построения. Только для удобства показа: на порядок построения не влияет.
@@ -263,10 +458,16 @@ pub struct Part {
     /// Материал детали целиком.
     #[serde(default)]
     pub material: Material,
+    /// Сила свечения детали целиком (`0.0` — не светится).
+    #[serde(default)]
+    pub glow: f32,
     /// Направления рёбер скруглений и фасок (по номеру элемента): помогают найти те же рёбра,
     /// когда изменение размеров сдвинуло их.
     #[serde(default)]
     pub edge_dirs: std::collections::BTreeMap<u64, Vec<DVec3>>,
+    /// Встроенная PNG-миниатюра детали в Base64 (для показа эскиза файла в Проводнике Windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_png: Option<String>,
 }
 
 impl Part {
@@ -478,38 +679,71 @@ impl Part {
         Some(self.face_colors.remove(at))
     }
 
-    /// Красит грань с центром `point`; `None` возвращает ей цвет детали. Материал грани не меняется.
+    fn update_face_style(&mut self, point: DVec3, normal: DVec3, update: impl FnOnce(&mut FaceColor)) {
+        let mut entry = self.take_face_entry(point).unwrap_or(FaceColor {
+            point,
+            normal,
+            color: None,
+            material: None,
+            glow: None,
+        });
+        entry.point = point;
+        entry.normal = normal;
+        update(&mut entry);
+        if entry.has_any() {
+            self.face_colors.push(entry);
+        }
+    }
+
+    /// Красит грань с центром `point`; `None` возвращает ей цвет детали. Материал и свечение не меняются.
     pub fn set_face_color(&mut self, point: DVec3, normal: DVec3, color: Option<Rgb>) {
-        let material = self.take_face_entry(point).and_then(|c| c.material);
-        if color.is_some() || material.is_some() {
-            self.face_colors.push(FaceColor { point, normal, color, material });
-        }
+        self.update_face_style(point, normal, |e| e.color = color);
     }
 
-    /// Задаёт материал грани с центром `point`; `None` возвращает материал детали. Цвет грани не меняется.
+    /// Задаёт материал грани с центром `point`; `None` возвращает материал детали. Цвет и свечение не меняются.
     pub fn set_face_material(&mut self, point: DVec3, normal: DVec3, material: Option<Material>) {
-        let color = self.take_face_entry(point).and_then(|c| c.color);
-        if color.is_some() || material.is_some() {
-            self.face_colors.push(FaceColor { point, normal, color, material });
-        }
+        self.update_face_style(point, normal, |e| e.material = material);
     }
 
-    /// Красит всю деталь: цвета отдельных граней сбрасываются, материалы граней остаются.
+    /// Задаёт силу свечения грани с центром `point`; `None` возвращает свечение детали.
+    pub fn set_face_glow(&mut self, point: DVec3, normal: DVec3, glow: Option<f32>) {
+        self.update_face_style(point, normal, |e| e.glow = glow.map(|v| v.clamp(0.0, 5.0)));
+    }
+
+    /// Текущая сила свечения грани с центром `point` (с учётом настройки всей детали).
+    pub fn face_glow(&self, point: DVec3) -> f32 {
+        self.face_colors
+            .iter()
+            .find(|c| (c.point - point).length() <= FACE_MATCH)
+            .and_then(|c| c.glow)
+            .unwrap_or(self.glow)
+    }
+
+    /// Красит всю деталь: цвета отдельных граней сбрасываются, материалы и свечение граней остаются.
     pub fn paint_part_color(&mut self, color: Option<Rgb>) {
         self.color = color;
         for c in &mut self.face_colors {
             c.color = None;
         }
-        self.face_colors.retain(|c| c.material.is_some());
+        self.face_colors.retain(FaceColor::has_any);
     }
 
-    /// Материал всей детали: материалы отдельных граней сбрасываются, цвета остаются.
+    /// Материал всей детали: материалы отдельных граней сбрасываются, цвета и свечение остаются.
     pub fn paint_part_material(&mut self, material: Material) {
         self.material = material;
         for c in &mut self.face_colors {
             c.material = None;
         }
-        self.face_colors.retain(|c| c.color.is_some());
+        self.face_colors.retain(FaceColor::has_any);
+    }
+
+    /// Задаёт силу свечения всей детали: собственные настройки свечения отдельных граней сбрасываются.
+    pub fn paint_part_glow(&mut self, glow: f32) {
+        self.glow = glow.clamp(0.0, 5.0);
+        for c in &mut self.face_colors {
+            c.glow = None;
+        }
+        self.face_colors.retain(FaceColor::has_any);
     }
 
     /// Запись о покраске каждой грани сетки (номер в `face_colors`). Грань после правки размеров
@@ -534,29 +768,35 @@ impl Part {
         out
     }
 
-    /// Цвета вершин сетки: на вершину r, g, b и номер материала (4 числа). Цвет и материал берутся
-    /// у детали и раскрашенных граней. Грани из `selected` подкрашиваются цветом выделения.
+    /// Цвета вершин сетки: на вершину r, g, b и упакованный `(материал + сила свечения)` (4 числа).
+    /// При отсутствии свечения 4-й компонент равен точно `material.id()`.
     pub fn vertex_colors(&self, mesh: &RenderMesh, selected: &[usize]) -> Vec<f32> {
+        let pack_style = |mat: Material, glow: f32| -> f32 {
+            let gq = (glow.clamp(0.0, 5.0) * 200.0).round();
+            mat.id() + gq * 100.0
+        };
         let body = self.color.unwrap_or(DEFAULT_COLOR);
         let painted = self.painted_faces(mesh);
+        let default_style = pack_style(self.material, self.glow);
         let faces: Vec<(Rgb, f32)> = (0..mesh.faces.len())
             .map(|i| {
                 let entry = painted[i].map(|k| &self.face_colors[k]);
                 let color = entry.and_then(|c| c.color).unwrap_or(body);
                 let material = entry.and_then(|c| c.material).unwrap_or(self.material);
+                let glow = entry.and_then(|c| c.glow).unwrap_or(self.glow);
                 let color = if selected.contains(&i) {
                     [0, 1, 2].map(|k| ((color[k] as u16 + SELECTED_FACE[k] as u16) / 2) as u8)
                 } else {
                     color
                 };
-                (color, material.id())
+                (color, pack_style(material, glow))
             })
             .collect();
         let mut out = Vec::with_capacity(mesh.vertices.len() / 7 * 4);
         for v in mesh.vertices.chunks_exact(7) {
-            let (color, material) = faces.get(v[6] as usize).copied().unwrap_or((body, self.material.id()));
+            let (color, style) = faces.get(v[6] as usize).copied().unwrap_or((body, default_style));
             out.extend(color.map(|c| c as f32 / 255.0));
-            out.push(material);
+            out.push(style);
         }
         out
     }
@@ -604,6 +844,141 @@ impl Part {
             }
         }
         rows
+    }
+
+    /// Список доступных тел на момент перед `before` (для выбора операндов булевых операций).
+    pub fn available_bodies(&self, before: Option<u64>) -> Vec<(Option<u64>, String)> {
+        let end = self.end_index(before);
+        let mut has_main = false;
+        let mut bodies: Vec<(u64, String)> = Vec::new();
+        for f in &self.features[..end] {
+            match &f.kind {
+                FeatureKind::Boss { separate, .. } | FeatureKind::Revolve { separate, .. } => {
+                    if *separate {
+                        bodies.push((f.id, f.name.clone()));
+                    } else {
+                        has_main = true;
+                    }
+                }
+                FeatureKind::Helix { cut, separate, .. } | FeatureKind::Sweep { cut, separate, .. } if !*cut => {
+                    if *separate {
+                        bodies.push((f.id, f.name.clone()));
+                    } else {
+                        has_main = true;
+                    }
+                }
+                FeatureKind::ImportBody { .. } => {
+                    bodies.push((f.id, f.name.clone()));
+                }
+                FeatureKind::Boolean { target, tool, separate, .. } => {
+                    if let Some(tid) = target {
+                        bodies.retain(|(id, _)| id != tid);
+                    } else {
+                        has_main = false;
+                    }
+                    bodies.retain(|(id, _)| id != tool);
+                    if *separate {
+                        bodies.push((f.id, f.name.clone()));
+                    } else {
+                        has_main = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        if has_main {
+            out.push((None, "Основное тело".to_string()));
+        }
+        out.extend(bodies.into_iter().map(|(id, name)| (Some(id), name)));
+        out
+    }
+
+    /// Индексы боковых граней вытягивания (для `Boss` — зелёная подсветка, для `Cut` — красная).
+    /// Возвращает `Some((face_indices, is_cut))` или `None`, если элемент не `Boss`/`Cut`.
+    pub fn feature_side_faces(&self, feature_id: u64, mesh: &RenderMesh) -> Option<(Vec<usize>, bool)> {
+        if mesh.faces.is_empty() {
+            return None;
+        }
+        let feature = self.feature(feature_id)?;
+        let (sk_id, is_cut, start, z_lo_rel, z_hi_rel) = match feature.kind {
+            FeatureKind::Boss { sketch, depth, flip, both, depth2, start, .. } => {
+                let sign = if flip { -1.0 } else { 1.0 };
+                let a = sign * depth;
+                let b = if both { -sign * depth2 } else { 0.0 };
+                (sketch, false, start, a.min(b), a.max(b))
+            }
+            FeatureKind::Cut { sketch, depth, through_all, flip, both, through_all2, depth2, start } => {
+                let sign = if flip { 1.0 } else { -1.0 };
+                let d1 = if through_all { 1e9 } else { depth };
+                let d2 = if both {
+                    if through_all2 { 1e9 } else { depth2 }
+                } else {
+                    0.0
+                };
+                let a = sign * d1;
+                let b = -sign * d2;
+                (sketch, true, start, a.min(b), a.max(b))
+            }
+            _ => return None,
+        };
+        let sk = self.sketch(sk_id)?;
+        let start_off = start.resolve_offset(&sk.plane).unwrap_or(0.0);
+        let (z_lo, z_hi) = (start_off + z_lo_rel, start_off + z_hi_rel);
+        let regs = sk.extract_regions();
+        let mut loops: Vec<Vec<DVec2>> = Vec::new();
+        if !regs.is_empty() {
+            for ri in sk.active_region_indices(feature_id, &regs) {
+                if let Some(r) = regs.get(ri) {
+                    loops.push(r.outer_poly.clone());
+                    loops.extend(r.hole_polys.iter().cloned());
+                }
+            }
+        }
+        if loops.is_empty() {
+            for sh in &sk.shapes {
+                if !sh.is_construction() {
+                    let pts = sh.outline();
+                    if pts.len() >= 2 {
+                        loops.push(pts);
+                    }
+                }
+            }
+        }
+        if loops.is_empty() {
+            return Some((Vec::new(), is_cut));
+        }
+
+        let n = sk.plane.normal();
+        let n_faces = mesh.faces.len();
+        let mut seen = vec![false; n_faces];
+        let mut ok = vec![true; n_faces];
+        const PROF_TOL: f64 = 0.45;
+        const Z_PAD: f64 = 0.40;
+        for v in mesh.vertices.chunks_exact(7) {
+            let fid = v[6] as usize;
+            if fid >= n_faces || !ok[fid] {
+                continue;
+            }
+            seen[fid] = true;
+            let vn = DVec3::new(v[3] as f64, v[4] as f64, v[5] as f64);
+            if vn.dot(n).abs() > 0.08 {
+                ok[fid] = false;
+                continue;
+            }
+            let p = DVec3::new(v[0] as f64, v[1] as f64, v[2] as f64);
+            let z = (p - sk.plane.origin).dot(n);
+            if z < z_lo - Z_PAD || z > z_hi + Z_PAD {
+                ok[fid] = false;
+                continue;
+            }
+            let p2 = sk.plane.to_local(p);
+            if min_poly_distance(p2, &loops) > PROF_TOL {
+                ok[fid] = false;
+            }
+        }
+        let faces = (0..n_faces).filter(|&i| seen[i] && ok[i]).collect();
+        Some((faces, is_cut))
     }
 
     /// Быстрый хэш содержимого детали для проверки изменений без выделения JSON-строк.
@@ -657,6 +1032,81 @@ impl Part {
         }
     }
 
+    /// Возвращает эскиз и фигуру-траекторию для операции `Sweep`.
+    pub fn sweep_path(&self, before: Option<u64>, path_sketch: u64, path_shape: usize) -> Result<(&Sketch, &SketchShape), String> {
+        let end = self.end_index(before);
+        let sk = self.features[..end]
+            .iter()
+            .find_map(|f| match &f.kind {
+                FeatureKind::Sketch(s) if f.id == path_sketch => Some(s),
+                _ => None,
+            })
+            .ok_or_else(|| "эскиз с траекторией не найден".to_string())?;
+        let sh = sk
+            .shapes
+            .get(path_shape)
+            .ok_or_else(|| "фигура траектории в эскизе удалена".to_string())?;
+        Ok((sk, sh))
+    }
+
+    /// Мировая ось для операции вращения (`Revolve`) с поддержкой оси из другого эскиза.
+    pub fn revolve_axis_3d(
+        &self,
+        before: Option<u64>,
+        sketch: &Sketch,
+        axis: RevolveAxis,
+    ) -> Result<(DVec3, DVec3), String> {
+        let (o, d, _) = self.helix_axis_3d(before, sketch, axis.into())?;
+        Ok((o, d))
+    }
+
+    /// Мировая ось и длина направляющего отрезка (используется в `Helix` и `Revolve`).
+    pub fn helix_axis_3d(
+        &self,
+        before: Option<u64>,
+        sketch: &Sketch,
+        axis: HelixAxis,
+    ) -> Result<(DVec3, DVec3, f64), String> {
+        let end = self.end_index(before);
+        match axis {
+            HelixAxis::OtherSketchSegment(other_id, shape_idx, seg_idx) => {
+                let other = self.features[..end]
+                    .iter()
+                    .find_map(|f| match &f.kind {
+                        FeatureKind::Sketch(s) if f.id == other_id => Some(s),
+                        _ => None,
+                    })
+                    .ok_or_else(|| "эскиз с осью не найден".to_string())?;
+                let sh = other
+                    .shapes
+                    .get(shape_idx)
+                    .ok_or_else(|| "линия оси на другом эскизе удалена".to_string())?;
+                let (a, b, bulge) = sh
+                    .segment(seg_idx)
+                    .ok_or_else(|| "отрезок оси на другом эскизе не найден".to_string())?;
+                if bulge.abs() > 1e-6 {
+                    return Err("ось должна быть прямым отрезком".into());
+                }
+                let wa = other.plane.to_world(a);
+                let wb = other.plane.to_world(b);
+                let delta = wb - wa;
+                let len = delta.length();
+                if len < MIN_SIZE {
+                    return Err("отрезок оси слишком короткий".into());
+                }
+                Ok((wa, delta / len, len))
+            }
+            HelixAxis::Segment(si, seg) => {
+                let (origin, dir) = sketch.revolve_axis_3d(RevolveAxis::Segment(si, seg))?;
+                let (a, b, _) = sketch.shapes[si].segment(seg).unwrap();
+                Ok((origin, dir, (b - a).length()))
+            }
+            HelixAxis::SketchX => Ok((sketch.plane.origin, sketch.plane.x, 40.0)),
+            HelixAxis::SketchY => Ok((sketch.plane.origin, sketch.plane.y, 40.0)),
+            HelixAxis::GlobalZ => Ok((sketch.plane.origin, DVec3::Z, 40.0)),
+        }
+    }
+
     /// Всё, от чего зависит результат элемента, кроме тела до него: его параметры и эскиз.
     fn feature_key(&self, index: usize) -> u64 {
         let feature = &self.features[index];
@@ -667,7 +1117,7 @@ impl Part {
             }
             _ => {}
         }
-        let sketch = feature.sketch_ref().and_then(|id| {
+        let hash_sketch = |id: u64| {
             self.features[..index].iter().find_map(|f| match &f.kind {
                 // Размеры эскиза на тело не влияют.
                 FeatureKind::Sketch(s) if f.id == id => Some(hash_serde(&(
@@ -678,17 +1128,31 @@ impl Part {
                 ))),
                 _ => None,
             })
-        });
-        hash_serde(&(&feature.kind, sketch))
+        };
+        let sketch = feature.sketch_ref().and_then(hash_sketch);
+        let extra = match &feature.kind {
+            FeatureKind::Boolean { tool, .. } => hash_sketch(*tool),
+            FeatureKind::Revolve { axis: RevolveAxis::OtherSketchSegment(other_id, _, _), .. }
+            | FeatureKind::Helix { axis: HelixAxis::OtherSketchSegment(other_id, _, _), .. } => hash_sketch(*other_id),
+            FeatureKind::Sweep { path_sketch, .. } => hash_sketch(*path_sketch),
+            _ => None,
+        };
+        hash_serde(&(&feature.kind, sketch, extra))
     }
 
-    fn apply(&mut self, index: usize, body: Option<&Shape>) -> Result<Option<Shape>, String> {
+    fn apply_step(
+        &mut self,
+        index: usize,
+        main_body: &mut Option<Rc<Shape>>,
+        bodies: &mut BTreeMap<u64, Rc<Shape>>,
+    ) -> Result<(), String> {
         let kind = self.features[index].kind.clone();
-        let find_sketch = |id: u64| {
+        let id = self.features[index].id;
+        let find_sketch = |sk_id: u64| {
             self.features[..index]
                 .iter()
                 .find_map(|f| match &f.kind {
-                    FeatureKind::Sketch(s) if f.id == id => Some(s),
+                    FeatureKind::Sketch(s) if f.id == sk_id => Some(s),
                     _ => None,
                 })
                 .ok_or_else(|| "эскиз не найден".to_string())
@@ -699,60 +1163,102 @@ impl Part {
                 if let FeatureKind::Plane(cur) = &mut self.features[index].kind {
                     cur.plane = updated;
                 }
-                Ok(None)
+                Ok(())
             }
-            FeatureKind::Sketch(_) => Ok(None),
-            FeatureKind::Boss { sketch, depth, flip } => {
+            FeatureKind::Sketch(_) => Ok(()),
+            FeatureKind::Boss { sketch, depth, flip, both, depth2, separate, start } => {
                 let sketch = find_sketch(*sketch)?;
-                if *depth < MIN_SIZE {
+                let start_offset = start.resolve_offset(&sketch.plane)?;
+                let d1 = *depth;
+                let d2 = if *both { *depth2 } else { 0.0 };
+                if (!*both && d1 < MIN_SIZE) || (*both && (d1 < 0.0 || d2 < 0.0 || d1 + d2 < MIN_SIZE)) {
                     return Err("глубина должна быть больше нуля".into());
                 }
                 let sign = if *flip { -1.0 } else { 1.0 };
-                let id = self.features[index].id;
                 // Призмы склеиваются между собой (они маленькие), а с деталью — одной операцией:
                 // булева операция над всей деталью на каждую призму отдельно очень дорога.
-                let tool = fuse_all(sketch.prisms_for_feature(sketch.plane.normal() * *depth * sign, id)?);
-                let result = tool.map(|t| match body {
-                    Some(b) => b.union(&t).shape,
-                    None => t,
-                });
-                Ok(result.map(|s| s.clean()))
+                if let Some(t) = fuse_all(sketch.prisms_two_sided_from(start_offset, sign, d1, d2, id)?) {
+                    push_solid_result(id, t, *separate, main_body, bodies);
+                }
+                Ok(())
             }
-            FeatureKind::Revolve { sketch, angle, axis, flip } => {
-                let sketch = find_sketch(*sketch)?;
-                let (origin, dir) = sketch.revolve_axis_3d(*axis)?;
+            FeatureKind::Revolve { sketch, angle, axis, flip, separate } => {
+                let sk = find_sketch(*sketch)?;
+                let (origin, dir) = self.revolve_axis_3d(Some(id), sk, *axis)?;
                 let sign = if *flip { -1.0 } else { 1.0 };
-                let id = self.features[index].id;
-                let tool = fuse_all(sketch.revolves_for_feature(origin, dir * sign, *angle, id)?);
-                let result = tool.map(|t| match body {
-                    Some(b) => b.union(&t).shape,
-                    None => t,
-                });
-                Ok(result.map(|s| s.clean()))
+                if let Some(t) = fuse_all(sk.revolves_for_feature(origin, dir * sign, *angle, id)?) {
+                    push_solid_result(id, t, *separate, main_body, bodies);
+                }
+                Ok(())
             }
-            FeatureKind::Cut { sketch, depth, through_all, flip } => {
+            FeatureKind::Helix {
+                sketch,
+                axis,
+                mode,
+                pitch,
+                turns,
+                section_diameter,
+                flip,
+                left_hand,
+                cut,
+                separate,
+            } => {
+                let sk = find_sketch(*sketch)?;
+                let (axis_origin, axis_dir, _) = self.helix_axis_3d(Some(id), sk, *axis)?;
+                let dir = if *flip { -axis_dir } else { axis_dir };
+                let Some(t) = fuse_all(sk.helices_for_feature(
+                    axis_origin,
+                    dir,
+                    *mode,
+                    *pitch,
+                    *turns,
+                    *section_diameter,
+                    *left_hand,
+                    id,
+                )?)
+                else {
+                    return Ok(());
+                };
+                apply_cut_or_add(id, t, *cut, *separate, main_body, bodies, "нет основного тела, из которого можно вырезать спиралью")
+            }
+            FeatureKind::Sweep { sketch, path_sketch, path_shape, frenet, cut, separate } => {
+                let sk = find_sketch(*sketch)?;
+                let (path_sk, path_sh) = self.sweep_path(Some(id), *path_sketch, *path_shape)?;
+                let path_wire = path_sh.path_wire(&path_sk.plane)?;
+                let Some(t) = fuse_all(sk.sweeps_for_feature(&path_wire, *frenet, id)?) else {
+                    return Ok(());
+                };
+                apply_cut_or_add(id, t, *cut, *separate, main_body, bodies, "нет основного тела, из которого можно вырезать по траектории")
+            }
+            FeatureKind::Cut { sketch, depth, through_all, flip, both, through_all2, depth2, start } => {
                 let sketch = find_sketch(*sketch)?;
-                let Some(body) = body else {
+                let start_offset = start.resolve_offset(&sketch.plane)?;
+                let Some(body) = main_body.as_ref() else {
                     return Err("нет тела, из которого можно вырезать".into());
                 };
-                let depth = if *through_all { THROUGH_ALL } else { *depth };
-                if depth < MIN_SIZE {
+                let d1 = if *through_all { THROUGH_ALL } else { *depth };
+                let d2 = if *both {
+                    if *through_all2 { THROUGH_ALL } else { *depth2 }
+                } else {
+                    0.0
+                };
+                if (!*both && d1 < MIN_SIZE) || (*both && (d1 < 0.0 || d2 < 0.0 || d1 + d2 < MIN_SIZE)) {
                     return Err("глубина должна быть больше нуля".into());
                 }
                 // Вырез по умолчанию идёт вглубь материала — против нормали эскиза.
                 let sign = if *flip { 1.0 } else { -1.0 };
-                let id = self.features[index].id;
-                let tool = fuse_all(sketch.prisms_for_feature(sketch.plane.normal() * depth * sign, id)?);
-                Ok(tool.map(|t| body.subtract(&t).shape.clean()))
+                if let Some(t) = fuse_all(sketch.prisms_two_sided_from(start_offset, sign, d1, d2, id)?) {
+                    *main_body = Some(Rc::new(body.subtract(&t).shape.clean()));
+                }
+                Ok(())
             }
             FeatureKind::Fillet { edges, radius: size } | FeatureKind::Chamfer { edges, distance: size } => {
                 let chamfer = matches!(kind, FeatureKind::Chamfer { .. });
                 let (what, size_name) = if chamfer { ("фаску", "размер фаски") } else { ("скругление", "радиус") };
-                let body = body.ok_or_else(|| format!("нет тела, на котором можно построить {what}"))?;
+                let body = main_body.as_deref().ok_or_else(|| format!("нет тела, на котором можно построить {what}"))?;
                 if *size < MIN_SIZE {
                     return Err(format!("{size_name} должен быть больше нуля"));
                 }
-                let id = self.features[index].id;
                 let known = self.edge_dirs.get(&id).filter(|d| d.len() == edges.len()).cloned().unwrap_or_default();
                 let (mut found, mut mids, mut dirs) = (Vec::new(), Vec::new(), Vec::new());
                 for (edge, mid, dir) in find_edges(body, edges, &known)? {
@@ -760,14 +1266,14 @@ impl Part {
                     mids.push(mid);
                     dirs.push(dir);
                 }
-                let build = |order: &[&Edge]| {
+                let build_sized = |s: f64, order: &[&Edge]| {
                     if chamfer {
-                        body.try_chamfer_edges(*size, order.iter().copied())
+                        body.try_chamfer_edges(s, order.iter().copied())
                     } else {
-                        body.try_fillet_edges(*size, order.iter().copied())
+                        body.try_fillet_edges(s, order.iter().copied())
                     }
                 };
-                match blend_edges(body, &found, build) {
+                match blend_edges(body, &found, |order| build_sized(*size, order)) {
                     Ok((shape, order)) => {
                         // Запоминаем удачный порядок рёбер — в следующий раз он сработает с первой попытки.
                         if let FeatureKind::Fillet { edges: stored, .. } | FeatureKind::Chamfer { edges: stored, .. } =
@@ -777,12 +1283,147 @@ impl Part {
                             *stored = order.iter().map(|&i| mids[i]).collect();
                         }
                         self.edge_dirs.insert(id, order.iter().map(|&i| dirs[i]).collect());
-                        Ok(Some(shape))
+                        *main_body = Some(Rc::new(shape));
+                        Ok(())
                     }
-                    Err(e) => Err(format!("не удалось построить {what} — {e}")),
+                    Err(e) => {
+                        if !e.contains("разрывами") {
+                            if let Some(max_ok) = max_blend_size(body, &found, *size, build_sized) {
+                                let s = format!("{max_ok:.1}");
+                                let s = s.strip_suffix(".0").unwrap_or(&s);
+                                return Err(format!("не удалось построить {what} — попробуйте размер до {s} мм"));
+                            }
+                        }
+                        Err(format!("не удалось построить {what} — {e}"))
+                    }
                 }
             }
+            FeatureKind::ImportBody { part, offset, rotate_deg } => {
+                let mut sub_part = (**part).clone();
+                let mut sub_engine = CadEngine::default();
+                let mut transformed = sub_engine
+                    .rebuild(&mut sub_part, None)
+                    .ok_or_else(|| "в импортируемом файле нет 3D-тела".to_string())?;
+                for (axis, deg) in [(DVec3::X, rotate_deg[0]), (DVec3::Y, rotate_deg[1]), (DVec3::Z, rotate_deg[2])] {
+                    if deg.abs() > 1e-9 {
+                        transformed = Rc::new(transformed.rotated(axis, deg.to_radians()));
+                    }
+                }
+                let off = DVec3::from_array(*offset);
+                if off.length_squared() > 1e-12 {
+                    transformed = Rc::new(transformed.translated(off));
+                }
+                bodies.insert(id, transformed);
+                Ok(())
+            }
+            FeatureKind::Boolean { op, target, tool, separate } => {
+                let body_a = match target {
+                    Some(tid) => bodies.remove(tid).ok_or_else(|| {
+                        "первое тело для булевой операции не найдено или уже использовано".to_string()
+                    })?,
+                    None => main_body.take().ok_or_else(|| "нет основного тела для булевой операции".to_string())?,
+                };
+                let body_b = if let Some(b) = bodies.remove(tool) {
+                    b
+                } else {
+                    let sk = find_sketch(*tool).map_err(|_| {
+                        "второе тело для булевой операции не найдено или уже использовано".to_string()
+                    })?;
+                    let prism = fuse_all(sk.prisms_two_sided(1.0, THROUGH_ALL, THROUGH_ALL, id)?)
+                        .ok_or_else(|| "в выбранном эскизе нет замкнутых контуров".to_string())?;
+                    Rc::new(prism)
+                };
+                let res = apply_boolean_op(*op, &body_a, &body_b)?;
+                push_solid_result(id, res, *separate, main_body, bodies);
+                Ok(())
+            }
         }
+    }
+}
+
+/// Помещает построенное тело в `bodies` (как отдельное) либо объединяет с `main_body`.
+fn push_solid_result(
+    id: u64,
+    solid: Shape,
+    separate: bool,
+    main_body: &mut Option<Rc<Shape>>,
+    bodies: &mut BTreeMap<u64, Rc<Shape>>,
+) {
+    if separate {
+        bodies.insert(id, Rc::new(solid.clean()));
+    } else {
+        let combined = match main_body.take() {
+            Some(m) => m.union(&solid).shape.clean(),
+            None => solid.clean(),
+        };
+        *main_body = Some(Rc::new(combined));
+    }
+}
+
+/// Вычитает `solid` из `main_body` при `cut = true`, иначе добавляет через `push_solid_result`.
+fn apply_cut_or_add(
+    id: u64,
+    solid: Shape,
+    cut: bool,
+    separate: bool,
+    main_body: &mut Option<Rc<Shape>>,
+    bodies: &mut BTreeMap<u64, Rc<Shape>>,
+    cut_err: &str,
+) -> Result<(), String> {
+    if cut {
+        let Some(body) = main_body.as_ref() else {
+            return Err(cut_err.to_string());
+        };
+        *main_body = Some(Rc::new(body.subtract(&solid).shape.clean()));
+    } else {
+        push_solid_result(id, solid, separate, main_body, bodies);
+    }
+    Ok(())
+}
+
+fn min_poly_distance(p: DVec2, loops: &[Vec<DVec2>]) -> f64 {
+    let mut best = f64::INFINITY;
+    for pts in loops {
+        if pts.len() < 2 {
+            continue;
+        }
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            let ab = b - a;
+            let len2 = ab.length_squared();
+            let t = if len2 > 1e-12 { ((p - a).dot(ab) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            let d = (p - (a + ab * t)).length();
+            if d < best {
+                best = d;
+            }
+        }
+    }
+    best
+}
+
+fn apply_boolean_op(op: BooleanOp, a: &Shape, b: &Shape) -> Result<Shape, String> {
+    let res = match op {
+        BooleanOp::Union => a.union(b).shape,
+        BooleanOp::Subtract => a.subtract(b).shape,
+        BooleanOp::Intersect => a.intersect(b).shape,
+    }
+    .clean();
+    if res.faces().next().is_none() {
+        return Err("булева операция дала пустой результат (тела не пересекаются или полностью вычтены)".into());
+    }
+    Ok(res)
+}
+
+fn combine_bodies(main: Option<&Rc<Shape>>, bodies: &BTreeMap<u64, Rc<Shape>>) -> Option<Rc<Shape>> {
+    if bodies.is_empty() {
+        return main.cloned();
+    }
+    let refs: Vec<&Shape> = main.into_iter().chain(bodies.values()).map(Rc::as_ref).collect();
+    match refs.len() {
+        0 => None,
+        1 => main.cloned().or_else(|| bodies.values().next().cloned()),
+        _ => Some(Rc::new(Shape::from(Compound::from_shapes(refs)))),
     }
 }
 
@@ -803,13 +1444,15 @@ impl CadEngine {
         budget: usize,
     ) -> (Option<Rc<Shape>>, Option<usize>) {
         let end = part.end_index(stop_before);
-        let mut body: Option<Rc<Shape>> = None;
+        let mut main_body: Option<Rc<Shape>> = None;
+        let mut bodies: BTreeMap<u64, Rc<Shape>> = BTreeMap::new();
+        let mut combined: Option<Rc<Shape>> = None;
         let mut reuse = true;
         let mut built = 0;
         for i in 0..end {
             let id = part.features[i].id;
             if !reuse && matches!(part.features[i].kind, FeatureKind::Sketch(_)) {
-                part.resolve_sketch_support(i, body.as_deref());
+                part.resolve_sketch_support(i, combined.as_deref());
             }
             let key = part.feature_key(i);
             reuse = reuse && self.cache.0.get(i).is_some_and(|c| c.id == id && c.key == key);
@@ -818,26 +1461,47 @@ impl CadEngine {
                 // Эскиз и плоскость ничего не строят и делаются мгновенно — в бюджет не входят.
                 if !matches!(part.features[i].kind, FeatureKind::Sketch(_) | FeatureKind::Plane(_)) {
                     if built == budget {
-                        return (body, Some(i));
+                        return (combined, Some(i));
                     }
                     built += 1;
                 }
-                let result = part.apply(i, body.as_deref()).map(|shape| shape.map(Rc::new));
+                let mut next_main = main_body.clone();
+                let mut next_bodies = bodies.clone();
+                let step_res = part.apply_step(i, &mut next_main, &mut next_bodies);
+                let result = match step_res {
+                    Ok(()) => {
+                        main_body = next_main;
+                        bodies = next_bodies;
+                        combined = combine_bodies(main_body.as_ref(), &bodies);
+                        Ok(combined.clone())
+                    }
+                    Err(e) => Err(e),
+                };
                 // Ключ считаем заново: скругление могло переставить свои рёбра.
                 let key = part.feature_key(i);
-                self.cache.0.push(Cached { id, key, result, mesh: None });
+                let saved_bodies = bodies.iter().map(|(&k, v)| (k, v.clone())).collect();
+                self.cache.0.push(Cached {
+                    id,
+                    key,
+                    result,
+                    main_body: main_body.clone(),
+                    bodies: saved_bodies,
+                    mesh: None,
+                });
+            } else {
+                main_body = self.cache.0[i].main_body.clone();
+                bodies = self.cache.0[i].bodies.iter().map(|(k, v)| (*k, v.clone())).collect();
+                if let Ok(Some(new_combined)) = &self.cache.0[i].result {
+                    combined = Some(new_combined.clone());
+                }
             }
             let error = match &self.cache.0[i].result {
-                Ok(Some(new_body)) => {
-                    body = Some(new_body.clone());
-                    None
-                }
-                Ok(None) => None,
+                Ok(_) => None,
                 Err(e) => Some(e.clone()),
             };
             part.features[i].error = error;
         }
-        (body, None)
+        (combined, None)
     }
 
     /// Сетка тела, построенного последним вызовом `rebuild` с тем же `stop_before`.
@@ -853,11 +1517,30 @@ impl CadEngine {
         }
     }
 
-    /// Экспортирует тело (пересчитывая только изменившиеся элементы) в STL или STEP.
-    pub fn export(&mut self, part: &mut Part, stop_before: Option<u64>, path: &str, step: bool) -> Result<(), String> {
+    /// Быстрая предпросмотрная сетка для промежуточных шагов пересчёта (не затирает кэш финальной сетки).
+    pub fn preview_mesh(&mut self, part: &Part, stop_before: Option<u64>) -> Arc<RenderMesh> {
+        let end = part.end_index(stop_before).min(self.cache.0.len());
+        let last = self.cache.0[..end].iter().rev().find_map(|c| match &c.result {
+            Ok(Some(shape)) => Some((shape.clone(), c.mesh.clone())),
+            _ => None,
+        });
+        match last {
+            Some((_, Some(cached))) => cached,
+            Some((shape, None)) => Arc::new(RenderMesh::from_shape_with_tolerance(&shape, 0.16)),
+            None => Arc::default(),
+        }
+    }
+
+    /// Экспортирует тело (пересчитывая только изменившиеся элементы) в выбранный 3D-формат.
+    pub fn export(
+        &mut self,
+        part: &mut Part,
+        stop_before: Option<u64>,
+        path: &str,
+        format: crate::export::ExportFormat,
+    ) -> Result<(), String> {
         let shape = self.rebuild(part, stop_before).ok_or("нет тела для экспорта")?;
-        let res = if step { shape.write_step(path) } else { shape.write_stl_with_tolerance(path, 0.01) };
-        res.map_err(|e| format!("ошибка экспорта: {e}"))
+        crate::export::export_shape(&shape, part, std::path::Path::new(path), format)
     }
 }
 
@@ -876,6 +1559,36 @@ fn torn_edges_of(shape: &Shape) -> usize {
         }
     }
     count.values().filter(|&&c| c % 2 == 1).count()
+}
+
+/// Находит максимальный допустимый размер скругления/фаски (с шагом 0,1 мм) на отрезке `[MIN_SIZE, wanted)`.
+fn max_blend_size(
+    body: &Shape,
+    edges: &[Edge],
+    wanted: f64,
+    build: impl Fn(f64, &[&Edge]) -> Option<Shape>,
+) -> Option<f64> {
+    if wanted <= MIN_SIZE {
+        return None;
+    }
+    let works = |s: f64| blend_edges(body, edges, |order| build(s, order)).is_ok();
+    if !works(MIN_SIZE) {
+        return None;
+    }
+    let mut lo = MIN_SIZE;
+    let mut hi = wanted;
+    for _ in 0..7 {
+        let mid = ((lo + hi) * 0.5 * 10.0).floor() / 10.0;
+        if mid <= lo + 1e-6 {
+            break;
+        }
+        if works(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Some((lo * 10.0).floor() / 10.0)
 }
 
 /// Скругление или фаска с проверкой результата. На сложных цепочках рёбер ядро иногда строит
@@ -1048,7 +1761,7 @@ mod tests {
             "Эскиз",
             FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 40.0, 30.0)])),
         );
-        part.add("Бобышка", FeatureKind::Boss { sketch: base, depth: 10.0, flip: false });
+        part.add("Бобышка", FeatureKind::Boss { sketch: base, depth: 10.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
 
         let body = part.rebuild(None).expect("тело после бобышки");
         let mesh = RenderMesh::from_shape(&body);
@@ -1068,7 +1781,7 @@ mod tests {
             "Эскиз",
             FeatureKind::Sketch(Sketch::new(plane, vec![SketchShape::Circle { cx: 0.0, cy: 0.0, r: 5.0 }])),
         );
-        part.add("Вырез", FeatureKind::Cut { sketch: hole, depth: 5.0, through_all: true, flip: false });
+        part.add("Вырез", FeatureKind::Cut { sketch: hole, depth: 5.0, through_all: true, flip: false, both: false, through_all2: false, depth2: 0.0, start: ExtrudeStart::SketchPlane });
 
         let body = part.rebuild(None).expect("тело после выреза");
         assert!(part.features.iter().all(|f| f.error.is_none()), "{:?}", part.features);
@@ -1085,7 +1798,7 @@ mod tests {
         let mut part = TestPart::default();
         let shapes = vec![rect(0.0, 0.0, 20.0, 20.0), SketchShape::Circle { cx: 10.0, cy: 10.0, r: 4.0 }];
         let s = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::FRONT, shapes)));
-        part.add("Бобышка", FeatureKind::Boss { sketch: s, depth: 5.0, flip: false });
+        part.add("Бобышка", FeatureKind::Boss { sketch: s, depth: 5.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
         let mesh = RenderMesh::from_shape(&part.rebuild(None).unwrap());
         assert_eq!(mesh.faces.len(), 7);
     }
@@ -1098,7 +1811,7 @@ mod tests {
             "Эскиз",
             FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 5.0, 5.0)])),
         );
-        part.add("Вырез", FeatureKind::Cut { sketch: s, depth: 5.0, through_all: false, flip: false });
+        part.add("Вырез", FeatureKind::Cut { sketch: s, depth: 5.0, through_all: false, flip: false, both: false, through_all2: false, depth2: 0.0, start: ExtrudeStart::SketchPlane });
         assert!(part.rebuild(None).is_none());
         assert!(part.features[1].error.is_some());
     }
@@ -1107,7 +1820,7 @@ mod tests {
         SketchShape::Path {
             points: points
                 .iter()
-                .map(|&(x, y, bulge)| PathPoint { id: 0, x, y, bulge, construction: false })
+                .map(|&(x, y, bulge)| PathPoint { id: 0, x, y, bulge, ..Default::default() })
                 .collect(),
             closed,
         }
@@ -1116,7 +1829,7 @@ mod tests {
     fn extruded(shape: SketchShape, depth: f64) -> (TestPart, Option<Rc<Shape>>) {
         let mut part = TestPart::default();
         let s = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![shape])));
-        part.add("Бобышка", FeatureKind::Boss { sketch: s, depth, flip: false });
+        part.add("Бобышка", FeatureKind::Boss { sketch: s, depth, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
         let body = part.rebuild(None);
         (part, body)
     }
@@ -1218,7 +1931,15 @@ mod tests {
         assert!((s.dim_value(&arc).unwrap() - 13.0).abs() < 1e-9);
         let p = s.shapes[0].points();
         assert!(close(p[1], 20.0, 0.0) && close(p[2], 20.0, 10.0));
-        assert!(s.set_dim(&arc, 4.0).unwrap_err().contains("хорды"));
+        // Если концы дуги зафиксированы замком, радиус меньше половины хорды задать нельзя;
+        // без замка хорда сжимается под требуемый радиус.
+        s.set_lock(DimRef::Point(0, 1), true);
+        s.set_lock(DimRef::Point(0, 2), true);
+        assert!(s.set_dim(&arc, 4.0).unwrap_err().contains("замочк"));
+        s.set_lock(DimRef::Point(0, 1), false);
+        s.set_lock(DimRef::Point(0, 2), false);
+        s.set_dim(&arc, 4.0).unwrap();
+        assert!((s.dim_value(&arc).unwrap() - 4.0).abs() < 1e-6);
 
         s.set_dim(&Dim::Size(DimRef::Segment(1, 2)), 8.0).unwrap();
         s.set_dim(&Dim::Size(DimRef::Segment(1, 1)), 6.0).unwrap();
@@ -1313,7 +2034,7 @@ mod tests {
             "Эскиз",
             FeatureKind::Sketch(Sketch::new(top, vec![SketchShape::Circle { cx: 0.0, cy: 0.0, r: 5.0 }])),
         );
-        let cut = part.add("Вырез", FeatureKind::Cut { sketch: hole, depth: 5.0, through_all: true, flip: false });
+        let cut = part.add("Вырез", FeatureKind::Cut { sketch: hole, depth: 5.0, through_all: true, flip: false, both: false, through_all2: false, depth2: 0.0, start: ExtrudeStart::SketchPlane });
         let full = part.rebuild(None).unwrap();
         let mesh = part.mesh(None);
         assert_eq!(mesh.faces.len(), 7);
@@ -1462,6 +2183,16 @@ mod tests {
         // Цвет всей детали убирает цвета граней.
         part.paint_part_color(Some([1, 2, 3]));
         assert!(part.face_colors.is_empty());
+
+        // Новые материалы (дерево, бумага, картон, фарфор, резина, кожа) имеют уникальные id и сохраняются.
+        let mut seen_ids = std::collections::BTreeSet::new();
+        for m in Material::ALL {
+            assert!(seen_ids.insert(m.id() as i32), "повтор id у материала {:?}", m);
+            part.paint_part_material(m);
+            assert!(ids(&part).iter().all(|&(_, mid)| mid == m.id()));
+            let roundtrip: Part = serde_json::from_str(&serde_json::to_string(&part.part).unwrap()).unwrap();
+            assert_eq!(roundtrip.material, m);
+        }
     }
 
     #[test]
@@ -1530,7 +2261,7 @@ mod tests {
         ];
         let mut part = TestPart::default();
         let sk = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, shapes)));
-        let boss = part.add("Бобышка", FeatureKind::Boss { sketch: sk, depth: 10.0, flip: false });
+        let boss = part.add("Бобышка", FeatureKind::Boss { sketch: sk, depth: 10.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
         let volume = |part: &mut TestPart| {
             let body = part.rebuild(None).expect("тело");
             let mesh = RenderMesh::from_shape(&body);
@@ -1601,7 +2332,7 @@ mod tests {
         // Брусок 40×30×20 и эскиз на его правой грани (x = 40): оси эскиза — Y и Z мира.
         let mut part = TestPart::default();
         let base = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 40.0, 30.0)])));
-        part.add("Бобышка", FeatureKind::Boss { sketch: base, depth: 20.0, flip: false });
+        part.add("Бобышка", FeatureKind::Boss { sketch: base, depth: 20.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
         let face = Plane { origin: DVec3::new(40.0, 0.0, 0.0), x: DVec3::Y, y: DVec3::Z };
         let circle = SketchShape::Circle { cx: 15.0, cy: 5.0, r: 3.0 };
         let on_face = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(face, vec![circle])));
@@ -1739,6 +2470,17 @@ mod tests {
             }
             last = now;
             if pending.is_none() {
+                if let Some(shape) = part.rebuild(None) {
+                    let t_mesh = std::time::Instant::now();
+                    let mesh = RenderMesh::from_shape(&shape);
+                    println!(
+                        "RenderMesh: {:>5.0} мс (граней {}, ребер {}, треуг {})",
+                        t_mesh.elapsed().as_secs_f64() * 1000.0,
+                        mesh.faces.len(),
+                        mesh.edges.len(),
+                        mesh.indices.len() / 3
+                    );
+                }
                 break;
             }
         }
@@ -2015,7 +2757,7 @@ mod tests {
             "Эскиз",
             FeatureKind::Sketch(Sketch::new(Plane::FRONT, vec![rect(-1.0, 0.0, 36.0, 36.0)])),
         );
-        part.add("Бобышка", FeatureKind::Boss { sketch: base, depth: 30.0, flip: false });
+        part.add("Бобышка", FeatureKind::Boss { sketch: base, depth: 30.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
         let plane = Plane { origin: DVec3::new(17.0, -30.0, 18.0), ..Plane::FRONT };
         let groove = path(
             &[
@@ -2027,7 +2769,7 @@ mod tests {
             true,
         );
         let cut = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(plane, vec![groove])));
-        part.add("Вырез", FeatureKind::Cut { sketch: cut, depth: 10.0, through_all: true, flip: false });
+        part.add("Вырез", FeatureKind::Cut { sketch: cut, depth: 10.0, through_all: true, flip: false, both: false, through_all2: false, depth2: 0.0, start: ExtrudeStart::SketchPlane });
         let body = part.rebuild(None).expect("брусок с пазом");
         let arcs: Vec<DVec3> = RenderMesh::from_shape(&body)
             .edges
@@ -2092,7 +2834,7 @@ mod tests {
         let _kernel = kernel();
         let mut part = TestPart::default();
         let sk1 = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 40.0, 30.0)])));
-        let boss1 = part.add("Бобышка-Вытянуть", FeatureKind::Boss { sketch: sk1, depth: 10.0, flip: false });
+        let boss1 = part.add("Бобышка-Вытянуть", FeatureKind::Boss { sketch: sk1, depth: 10.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
         let body1 = part.rebuild(None).unwrap();
         let top_face = RenderMesh::from_shape(&body1)
             .faces
@@ -2105,7 +2847,7 @@ mod tests {
         );
         sk2_data.shapes.push(SketchShape::Circle { cx: 0.0, cy: 0.0, r: 5.0 });
         let sk2 = part.add("Эскиз", FeatureKind::Sketch(sk2_data));
-        part.add("Бобышка-Вытянуть", FeatureKind::Boss { sketch: sk2, depth: 5.0, flip: false });
+        part.add("Бобышка-Вытянуть", FeatureKind::Boss { sketch: sk2, depth: 5.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
         let body2 = part.rebuild(None).unwrap();
         let hi2 = RenderMesh::from_shape(&body2).bounds.unwrap().1;
         assert!((hi2.z - 15.0).abs() < 1e-4, "{hi2:?}");
@@ -2150,7 +2892,7 @@ mod tests {
                 vec![SketchShape::Circle { cx: 20.0, cy: 15.0, r: 6.0 }],
             )),
         );
-        part.add("Вырез-Вытянуть", FeatureKind::Cut { sketch: sk2, depth: 12.0, through_all: true, flip: false });
+        part.add("Вырез-Вытянуть", FeatureKind::Cut { sketch: sk2, depth: 12.0, through_all: true, flip: false, both: false, through_all2: false, depth2: 0.0, start: ExtrudeStart::SketchPlane });
         let body = part.rebuild(None).unwrap();
         let mesh = RenderMesh::from_shape(&body);
         assert!(mesh.pick_hit(DVec3::new(20.0, 15.0, 50.0), -DVec3::Z).is_none());
@@ -2214,7 +2956,7 @@ mod tests {
             "Эскиз",
             FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 20.0, 10.0), rect(10.0, 0.0, 20.0, 10.0)])),
         );
-        let boss_id = part.add("Бобышка", FeatureKind::Boss { sketch: sk_id, depth: 5.0, flip: false });
+        let boss_id = part.add("Бобышка", FeatureKind::Boss { sketch: sk_id, depth: 5.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
         // Выбираем только общую область пересечения (15, 5) — аналогично выбору на чертеже перед выдавливанием.
         part.sketch_mut(sk_id).unwrap().set_region_anchors(boss_id, vec![DVec2::new(15.0, 5.0)]);
         let body = part.rebuild(None).unwrap();
@@ -2253,7 +2995,7 @@ mod tests {
         let mut sk = Sketch::with_support(dp.plane, Some(SketchSupport::DatumPlane(plane_id)));
         sk.shapes.push(rect(0.0, 0.0, 10.0, 10.0));
         let sk_id = part.add("Эскиз", FeatureKind::Sketch(sk));
-        part.add("Бобышка", FeatureKind::Boss { sketch: sk_id, depth: 4.0, flip: false });
+        part.add("Бобышка", FeatureKind::Boss { sketch: sk_id, depth: 4.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
         let body = part.rebuild(None).unwrap();
         let (lo, hi) = RenderMesh::from_shape(&body).bounds.unwrap();
         // Наклонная плоскость под 45°: высота верхней вершины = 10 + (10 + 4) / sqrt(2) ≈ 19.8995.
@@ -2451,7 +3193,7 @@ mod tests {
         let mut part = TestPart::default();
         // Куб [0..20, 0..20, 0..20] со сквозным круглым отверстием r=4 в центре (10, 10).
         let base_sk = part.add("Основа", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 20.0, 20.0)])));
-        part.add("Бобышка", FeatureKind::Boss { sketch: base_sk, depth: 20.0, flip: false });
+        part.add("Бобышка", FeatureKind::Boss { sketch: base_sk, depth: 20.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
         let hole_sk = part.add(
             "Отверстие",
             FeatureKind::Sketch(Sketch::new(
@@ -2459,7 +3201,7 @@ mod tests {
                 vec![SketchShape::Circle { cx: 10.0, cy: 10.0, r: 4.0 }],
             )),
         );
-        part.add("Вырез", FeatureKind::Cut { sketch: hole_sk, depth: 20.0, through_all: true, flip: true });
+        part.add("Вырез", FeatureKind::Cut { sketch: hole_sk, depth: 20.0, through_all: true, flip: true, both: false, through_all2: false, depth2: 0.0, start: ExtrudeStart::SketchPlane });
         let body = part.rebuild(None).unwrap();
         let mesh = RenderMesh::from_shape(&body);
 
@@ -2504,7 +3246,7 @@ mod tests {
         let sk1 = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::FRONT, vec![rect(0.0, 0.0, 10.0, 20.0)])));
         part.add(
             "Бобышка-Вращать",
-            FeatureKind::Revolve { sketch: sk1, angle: 360.0, axis: RevolveAxis::SketchY, flip: false },
+            FeatureKind::Revolve { sketch: sk1, angle: 360.0, axis: RevolveAxis::SketchY, flip: false, separate: false },
         );
         let body = part.rebuild(None).unwrap();
         let mesh = RenderMesh::from_shape(&body);
@@ -2519,8 +3261,8 @@ mod tests {
         let mut s2 = Sketch::new(Plane::FRONT, vec![rect(10.0, 0.0, 10.0, 15.0)]);
         s2.shapes.push(SketchShape::Path {
             points: vec![
-                PathPoint { id: 0, x: 0.0, y: 0.0, bulge: 0.0, construction: true },
-                PathPoint { id: 0, x: 0.0, y: 20.0, bulge: 0.0, construction: true },
+                PathPoint { id: 0, x: 0.0, y: 0.0, bulge: 0.0, construction: true, ..Default::default() },
+                PathPoint { id: 0, x: 0.0, y: 20.0, bulge: 0.0, construction: true, ..Default::default() },
             ],
             closed: false,
         });
@@ -2528,7 +3270,7 @@ mod tests {
         let sk2 = part2.add("Эскиз", FeatureKind::Sketch(s2));
         part2.add(
             "Бобышка-Вращать",
-            FeatureKind::Revolve { sketch: sk2, angle: 180.0, axis: RevolveAxis::Segment(1, 0), flip: false },
+            FeatureKind::Revolve { sketch: sk2, angle: 180.0, axis: RevolveAxis::Segment(1, 0), flip: false, separate: false },
         );
         let body2 = part2.rebuild(None).unwrap();
         let mesh2 = RenderMesh::from_shape(&body2);
@@ -2543,9 +3285,985 @@ mod tests {
         let sk3 = part3.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::FRONT, vec![rect(-5.0, 0.0, 10.0, 10.0)])));
         part3.add(
             "Бобышка-Вращать",
-            FeatureKind::Revolve { sketch: sk3, angle: 360.0, axis: RevolveAxis::SketchY, flip: false },
+            FeatureKind::Revolve { sketch: sk3, angle: 360.0, axis: RevolveAxis::SketchY, flip: false, separate: false },
         );
         assert!(part3.rebuild(None).is_none());
         assert!(part3.part.features[1].error.as_deref().unwrap_or("").contains("пересекает"));
+    }
+
+    #[test]
+    fn fillet_reports_max_working_radius() {
+        let _kernel = kernel();
+        let mut part = TestPart::default();
+        // Плита высотой 4 мм: скругление верхней кромки на r=6.0 невозможно, но до ~3.8 мм работает.
+        let sk = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 20.0, 10.0)])));
+        part.add("Бобышка", FeatureKind::Boss { sketch: sk, depth: 4.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
+        let body = part.rebuild(None).unwrap();
+        let mesh = RenderMesh::from_shape(&body);
+        let top_edge = mesh
+            .edges
+            .iter()
+            .find(|e| (e.mid - DVec3::new(10.0, 0.0, 4.0)).length() < 0.1)
+            .unwrap()
+            .mid;
+        let fillet_id = part.add("Скругление", FeatureKind::Fillet { edges: vec![top_edge], radius: 6.0 });
+        part.rebuild(None);
+        let err = part.part.feature(fillet_id).unwrap().error.clone().unwrap();
+        assert!(err.contains("до "), "ожидалась подсказка макс. радиуса: {err}");
+        let max_r: f64 = err.split("до ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        assert!(max_r >= 3.0 && max_r <= 4.0, "ожидался max_r ~ 3.5..4.0, получено {max_r}");
+
+        if let FeatureKind::Fillet { radius, .. } = &mut part.part.feature_mut(fillet_id).unwrap().kind {
+            *radius = max_r;
+        }
+        part.rebuild(None);
+        assert!(part.part.feature(fillet_id).unwrap().error.is_none());
+    }
+
+    #[test]
+    fn arc_endpoints_stay_on_lines_when_radius_changed_and_bent() {
+        use crate::sketch::{arc_mid, arc_radius, bulge_through};
+
+        // Линия 0: x = 0 (от (0,0) до (0,50)); Линия 1: y = x (от (0,0) до (40,40)).
+        // Дуга между (0,25) и (25,25) с хордой 25 и радиусом ~20: затем ставим R=10 (< хорда/2).
+        let bulge = bulge_through(DVec2::new(0.0, 25.0), DVec2::new(25.0, 25.0), DVec2::new(12.5, 29.4));
+        let mut sk = Sketch::new(
+            Plane::TOP,
+            vec![
+                path(&[(0.0, 0.0, 0.0), (0.0, 50.0, 0.0)], false),
+                path(&[(0.0, 0.0, 0.0), (40.0, 40.0, 0.0)], false),
+                path(&[(0.0, 25.0, bulge), (25.0, 25.0, 0.0)], false),
+            ],
+        );
+        // Фиксируем обе базовые линии.
+        sk.set_lock(DimRef::Segment(0, 0), true);
+        sk.set_lock(DimRef::Segment(1, 0), true);
+        // Привязка концов дуги к линиям через совпадение точки и отрезка (как при SnapKind::OnLine).
+        sk.align(Pick::Ref(DimRef::Segment(0, 0)), Pick::Ref(DimRef::Point(2, 0)), Relation::Coincident)
+            .unwrap();
+        sk.align(Pick::Ref(DimRef::Segment(1, 0)), Pick::Ref(DimRef::Point(2, 1)), Relation::Coincident)
+            .unwrap();
+
+        let dim = Dim::Size(DimRef::Segment(2, 0));
+        sk.store_dim(dim);
+        sk.set_dim(&dim, 10.0).unwrap();
+
+        let r_after = sk.dim_value(&dim).unwrap();
+        assert!((r_after - 10.0).abs() < 0.05, "ожидался радиус 10.0, получено {r_after}");
+        let p0 = sk.shapes[2].points()[0];
+        let p1 = sk.shapes[2].points()[1];
+        assert!(p0.x.abs() < 0.05, "начало дуги должно остаться на линии x=0: {p0:?}");
+        assert!((p1.x - p1.y).abs() < 0.05, "конец дуги должен остаться на линии y=x: {p1:?}");
+
+        // Имитируем перетаскивание средней точки дуги: концы остаются на линиях, радиус меняется.
+        let (_, _, cur_b) = sk.shapes[2].segment(0).unwrap();
+        let mid_now = arc_mid(p0, p1, cur_b);
+        assert_eq!(sk.nearest_arc(mid_now, 1.0), Some((2, 0)));
+
+        let new_mid = DVec2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5 + 8.0);
+        let new_bulge = bulge_through(p0, p1, new_mid);
+        let target_r = arc_radius(p0, p1, new_bulge);
+        if let SketchShape::Path { points, .. } = &mut sk.shapes[2] {
+            points[0].bulge = new_bulge;
+        }
+        sk.set_dim_target(dim, target_r);
+        sk.solve_relations(&[]);
+
+        let r_bent = sk.dim_value(&dim).unwrap();
+        let bp0 = sk.shapes[2].points()[0];
+        let bp1 = sk.shapes[2].points()[1];
+        assert!((r_bent - target_r).abs() < 0.05, "радиус после изгиба: {r_bent} vs {target_r}");
+        assert!((r_bent - 10.0).abs() > 0.2, "радиус должен измениться после перетаскивания середины: {r_bent}");
+        assert!(bp0.x.abs() < 0.05, "начало дуги после изгиба ушло с линии x=0: {bp0:?}");
+        assert!((bp1.x - bp1.y).abs() < 0.05, "конец дуги после изгиба ушёл с линии y=x: {bp1:?}");
+    }
+
+    #[test]
+    fn continuous_line_splits_each_closed_loop_into_separate_shape() {
+        // Непрерывная линия от (0,0) делает 1-е отверстие [10..20 x 0..10], затем 2-е [30..40 x 0..10].
+        let mut sk = Sketch::new(
+            Plane::TOP,
+            vec![path(
+                &[
+                    (0.0, 0.0, 0.0),
+                    (10.0, 0.0, 0.0),
+                    (20.0, 0.0, 0.0),
+                    (20.0, 10.0, 0.0),
+                    (10.0, 10.0, 0.0),
+                ],
+                false,
+            )],
+        );
+        // Ставим замок на точку 2 первого отверстия — ссылка должна переехать вместе с петлёй.
+        sk.set_lock(DimRef::Point(0, 2), true);
+        let hole1 = sk.split_closed_loop(0, 1, 0.0, false).expect("1-е отверстие должно отделиться");
+        assert_eq!(hole1, 1);
+        assert!(sk.shapes[hole1].is_closed());
+        assert_eq!(sk.shapes[hole1].points().len(), 4);
+        assert!(sk.is_point_locked(hole1, 1));
+        assert!(!sk.shapes[0].is_closed());
+
+        // Продолжаем ту же непрерывную линию ко 2-му отверстию [30..40 x 0..10].
+        if let SketchShape::Path { points, .. } = &mut sk.shapes[0] {
+            for (x, y) in [(30.0, 0.0), (40.0, 0.0), (40.0, 10.0), (30.0, 10.0)] {
+                points.push(PathPoint::new(DVec2::new(x, y)));
+            }
+        }
+        let hole2 = sk.split_closed_loop(0, 2, 0.0, false).expect("2-е отверстие должно отделиться");
+        assert_eq!(hole2, 2);
+        assert!(sk.shapes[hole2].is_closed());
+        assert_eq!(sk.shapes[hole2].points().len(), 4);
+
+        // Оба отверстия — независимые фигуры и отдельные замкнутые области.
+        let regs = sk.extract_regions();
+        assert_eq!(regs.len(), 2);
+        assert!(regs.iter().any(|r| r.contains_point(DVec2::new(15.0, 5.0))));
+        assert!(regs.iter().any(|r| r.contains_point(DVec2::new(35.0, 5.0))));
+    }
+
+    #[test]
+    fn smooth_vertex_joins_line_arc_and_two_arcs() {
+        // 1. Две прямые — гладкое сопряжение не предлагается.
+        let two_lines = Sketch::new(Plane::TOP, vec![path(&[(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (20.0, 10.0, 0.0)], false)]);
+        assert!(two_lines.vertex_smooth_pair(DimRef::Point(0, 1)).is_none());
+
+        // 2. Прямая + дуга: гладкое сопряжение делает касательную в вершине равной направлению прямой.
+        let mut sk1 = Sketch::new(
+            Plane::TOP,
+            vec![path(&[(0.0, 0.0, 0.0), (10.0, 0.0, -0.3), (20.0, 10.0, 0.0)], false)],
+        );
+        assert!(sk1.vertex_smooth_pair(DimRef::Point(0, 1)).is_some());
+        sk1.smooth_vertex(DimRef::Point(0, 1)).unwrap();
+        let (_, _, b_smooth) = sk1.shapes[0].segment(1).unwrap();
+        let expected_b = (std::f64::consts::FRAC_PI_8).tan();
+        assert!((b_smooth - expected_b).abs() < 1e-4, "ожидался bulge={expected_b}, получено {b_smooth}");
+        assert!(sk1.conflict_rels.is_empty());
+
+        // После сдвига конца дуги решатель удерживает гладкое сопряжение в вершине 1.
+        if let SketchShape::Path { points, .. } = &mut sk1.shapes[0] {
+            points[2].y = 20.0;
+        }
+        sk1.solve_relations(&[(0, 2)]);
+        let (_, _, b_moved) = sk1.shapes[0].segment(1).unwrap();
+        let chord = DVec2::new(10.0, 20.0).normalize();
+        let tan_out = DVec2::from_angle(-2.0 * b_moved.atan()).rotate(chord);
+        assert!((tan_out - DVec2::X).length() < 1e-3, "касательная должна оставаться (1,0): {tan_out:?}");
+
+        // 3. Две кривые (дуги) в одной вершине — касательные на входе и выходе совпадают.
+        let mut sk2 = Sketch::new(
+            Plane::TOP,
+            vec![path(&[(0.0, 0.0, 0.5), (10.0, 5.0, -0.4), (20.0, 0.0, 0.0)], false)],
+        );
+        sk2.smooth_vertex(DimRef::Point(0, 1)).unwrap();
+        let (a0, v1, b1) = sk2.shapes[0].segment(0).unwrap();
+        let (v2, b0, b2) = sk2.shapes[0].segment(1).unwrap();
+        let t_in = DVec2::from_angle(2.0 * b1.atan()).rotate((v1 - a0).normalize());
+        let t_out = DVec2::from_angle(-2.0 * b2.atan()).rotate((b0 - v2).normalize());
+        assert!((t_in - t_out).length() < 1e-4, "касательные двух дуг должны совпадать: {t_in:?} vs {t_out:?}");
+        assert!(sk2.conflict_rels.is_empty());
+    }
+
+    #[test]
+    fn bezier_polyline_handles_and_extrude() {
+        let _kernel = kernel();
+        let mut shape = SketchShape::Path {
+            points: vec![
+                PathPoint {
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                    construction: false,
+                    in_vec: [-8.0, 0.0],
+                    out_vec: [8.0, 0.0],
+                    smooth_vec: true,
+                },
+                PathPoint {
+                    id: 0,
+                    x: 20.0,
+                    y: 4.0,
+                    bulge: 0.0,
+                    construction: false,
+                    in_vec: [0.0, -5.0],
+                    out_vec: [4.0, 6.0],
+                    smooth_vec: false,
+                },
+                PathPoint {
+                    id: 0,
+                    x: 10.0,
+                    y: 16.0,
+                    bulge: 0.0,
+                    construction: false,
+                    in_vec: [0.0, 0.0],
+                    out_vec: [0.0, 0.0],
+                    smooth_vec: false,
+                },
+            ],
+            closed: true,
+        };
+        assert!(shape.outline().len() > 30);
+
+        // Проверяем трансформацию касательных векторов при повороте и масштабе.
+        let mut copy = shape.clone();
+        copy.rotate(DVec2::ZERO, std::f64::consts::FRAC_PI_2);
+        let _ = copy.scale(DVec2::ZERO, 2.0);
+        if let SketchShape::Path { points, .. } = &copy {
+            // [8, 0] -> rotate +90° -> [0, 8] -> scale *2 -> [0, 16]
+            assert!((DVec2::from(points[0].out_vec) - DVec2::new(0.0, 16.0)).length() < 1e-6);
+            assert!(points[0].smooth_vec);
+            assert!(!points[1].smooth_vec);
+        } else {
+            panic!("ожидался Path");
+        }
+
+        // Замкнутая область и 3D-выдавливание (через Edge::bezier) работают без ошибок.
+        let sk = Sketch::new(Plane::TOP, vec![shape.clone()]);
+        assert_eq!(sk.extract_regions().len(), 1);
+        let mut part = TestPart::default();
+        let sk_id = part.add("Эскиз", FeatureKind::Sketch(sk));
+        part.add("Бобышка", FeatureKind::Boss { sketch: sk_id, depth: 8.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane });
+        let body = part.rebuild(None).expect("деталь с кривой Безье должна перестроиться");
+        let mesh = RenderMesh::from_shape(&body);
+        assert!(!mesh.indices.is_empty() && !mesh.faces.is_empty(), "сетка 3D-тела Безье пуста");
+        let _ = shape.mirror(DVec2::ZERO, DVec2::Y);
+    }
+
+    #[test]
+    fn angle_dimensions_degrees_parallel_and_slope() {
+        // 1. Одиночный отрезок: переключение длины в угол к горизонту (°) и задание 60° вокруг залоченного начала.
+        let mut s1 = sketch(vec![path(&[(0.0, 0.0, 0.0), (10.0, 0.0, 0.0)], false)]);
+        s1.set_lock(DimRef::Point(0, 0), true);
+        let len_dim = s1.element_dim(DimRef::Segment(0, 0)).unwrap();
+        let slope_dim = s1.toggle_angle_dim(&len_dim).expect("отрезок должен переключаться на угол");
+        assert_eq!(slope_dim, Dim::Angle(DimRef::Segment(0, 0), DimRef::Origin));
+        assert_eq!(s1.toggle_angle_dim(&slope_dim), Some(len_dim));
+        s1.store_dim(slope_dim);
+        s1.set_dim(&slope_dim, 60.0).unwrap();
+
+        let p = s1.shapes[0].points();
+        assert!(close(p[0], 0.0, 0.0), "начало должно остаться на месте: {p:?}");
+        assert!(
+            close(p[1], 10.0 * 60.0_f64.to_radians().cos(), 10.0 * 60.0_f64.to_radians().sin()),
+            "ожидался угол 60°: {p:?}"
+        );
+        assert!((s1.dim_value(&slope_dim).unwrap() - 60.0).abs() < 1e-6);
+
+        // 2. Два параллельных отрезка: pair_dim даёт расстояние, toggle_angle_dim — угол в градусах.
+        let mut s2 = sketch(vec![
+            path(&[(0.0, 0.0, 0.0), (20.0, 0.0, 0.0)], false),
+            path(&[(0.0, 10.0, 0.0), (20.0, 10.0, 0.0)], false),
+        ]);
+        let (a, b) = (DimRef::Segment(0, 0), DimRef::Segment(1, 0));
+        let dist = s2.pair_dim(a, b).unwrap();
+        assert!(matches!(dist, Dim::Distance(..)));
+        let ang = s2.toggle_angle_dim(&dist).expect("параллельные линии должны переключаться в угол");
+        assert_eq!(ang, Dim::Angle(a, b));
+        s2.store_dim(ang);
+        s2.set_dim(&ang, 30.0).unwrap();
+        assert!((s2.dim_value(&ang).unwrap() - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn two_sided_boss_and_cut_with_custom_depths() {
+        let _kernel = kernel();
+        let mut part = TestPart::default();
+        let sk1 = part.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 20.0, 20.0)])));
+        part.add(
+            "Бобышка",
+            FeatureKind::Boss { sketch: sk1, depth: 12.0, flip: false, both: true, depth2: 5.0, separate: false, start: ExtrudeStart::SketchPlane },
+        );
+        let body1 = part.rebuild(None).unwrap();
+        let mesh1 = RenderMesh::from_shape(&body1);
+        let (lo, hi) = mesh1.bounds.unwrap();
+        assert!((lo.z + 5.0).abs() < 0.05 && (hi.z - 12.0).abs() < 0.05, "ожидалось z ∈ [-5, 12], получено {lo:?}..{hi:?}");
+        assert_eq!(mesh1.faces.len(), 6, "двусторонняя бобышка должна быть цельной (6 граней)");
+
+        // Двусторонний вырез в центре (10, 10): на 8 мм в -Z (прорезает -5) и на 3 мм в +Z (до z = +3).
+        let sk2 = part.add("Вырез-эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(7.0, 7.0, 6.0, 6.0)])));
+        part.add(
+            "Вырез",
+            FeatureKind::Cut {
+                sketch: sk2,
+                depth: 8.0,
+                through_all: false,
+                flip: false,
+                both: true,
+                through_all2: false,
+                depth2: 3.0,
+                start: ExtrudeStart::SketchPlane,
+            },
+        );
+        let body2 = part.rebuild(None).unwrap();
+        let mesh2 = RenderMesh::from_shape(&body2);
+        let (_, t_hole) = mesh2.pick_hit(DVec3::new(10.0, 10.0, -20.0), DVec3::Z).unwrap();
+        let z_hole = -20.0 + t_hole;
+        assert!((z_hole - 3.0).abs() < 0.05, "ожидался потолок выреза на z=3.0, получено {z_hole}");
+        let (_, t_side) = mesh2.pick_hit(DVec3::new(2.0, 2.0, -20.0), DVec3::Z).unwrap();
+        let z_side = -20.0 + t_side;
+        assert!((z_side + 5.0).abs() < 0.05, "ожидался низ бобышки на z=-5.0, получено {z_side}");
+    }
+
+    #[test]
+    fn glowing_face_and_part_colors_pack_and_persist() {
+        let _kernel = kernel();
+        let (mut part, shape) = extruded(rect(0.0, 0.0, 10.0, 10.0), 5.0);
+        let mesh = RenderMesh::from_shape(&shape.unwrap());
+        let top = mesh.faces.iter().position(|f| f.normal.z > 0.9).unwrap();
+
+        // Свечение отдельной грани с цветным стеклом и сохранение при перекраске в чёрный.
+        part.set_face_material(mesh.faces[top].origin, mesh.faces[top].normal, Some(Material::ColoredGlass));
+        part.set_face_glow(mesh.faces[top].origin, mesh.faces[top].normal, Some(1.75));
+        part.set_face_color(mesh.faces[top].origin, mesh.faces[top].normal, Some([16, 18, 22]));
+        assert!((part.face_glow(mesh.faces[top].origin) - 1.75).abs() < 1e-6);
+
+        let colors = part.vertex_colors(&mesh, &[]);
+        let unpack = |w: f32| -> (i32, f32) {
+            let packed = (w + 0.5) as i32;
+            (packed % 100, (packed / 100) as f32 / 200.0)
+        };
+        for (v, c) in mesh.vertices.chunks_exact(7).zip(colors.chunks_exact(4)) {
+            let (mat, g) = unpack(c[3]);
+            if v[6] as usize == top {
+                assert_eq!(mat, 10);
+                assert!((g - 1.75).abs() < 1e-3);
+            } else {
+                assert_eq!(mat, 0);
+                assert_eq!(g, 0.0);
+            }
+        }
+
+        // Сохранение/загрузка и свечение всей детали.
+        let saved: Part = serde_json::from_str(&serde_json::to_string(&part.part).unwrap()).unwrap();
+        assert!((saved.face_glow(mesh.faces[top].origin) - 1.75).abs() < 1e-6);
+        part.paint_part_glow(2.5);
+        assert!(part.face_colors.iter().all(|c| c.glow.is_none()));
+        assert!((part.face_glow(mesh.faces[top].origin) - 2.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn exports_obj_glb_iges_brep_step_stl() {
+        let _kernel = kernel();
+        let (mut part, shape) = extruded(rect(0.0, 0.0, 12.0, 8.0), 6.0);
+        let shape = shape.unwrap();
+        part.paint_part_color(Some([200, 120, 60]));
+        part.paint_part_material(Material::PolishedMetal);
+
+        let dir = std::env::temp_dir();
+        for (fmt, magic) in [
+            (crate::export::ExportFormat::Obj, "mtllib "),
+            (crate::export::ExportFormat::Iges, ""),
+            (crate::export::ExportFormat::Brep, "DBRep_DrawableShape"),
+            (crate::export::ExportFormat::Step, "ISO-10303-21"),
+            (crate::export::ExportFormat::Stl, ""),
+        ] {
+            let p = dir.join(format!("mysolid_export_test.{}", fmt.ext()));
+            crate::export::export_shape(&shape, &part.part, &p, fmt).unwrap();
+            let bytes = std::fs::read(&p).unwrap();
+            assert!(!bytes.is_empty(), "пустой файл экспорта {:?}", fmt);
+            if !magic.is_empty() {
+                assert!(String::from_utf8_lossy(&bytes).contains(magic), "нет заголовка {magic} в {:?}", fmt);
+            }
+            let _ = std::fs::remove_file(&p);
+        }
+        let _ = std::fs::remove_file(dir.join("mysolid_export_test.mtl"));
+
+        let glb_path = dir.join("mysolid_export_test.glb");
+        crate::export::export_shape(&shape, &part.part, &glb_path, crate::export::ExportFormat::Glb).unwrap();
+        let glb = std::fs::read(&glb_path).unwrap();
+        assert!(glb.starts_with(b"glTF"), "заголовок glTF отсутствует");
+        let _ = std::fs::remove_file(&glb_path);
+    }
+
+    #[test]
+    fn side_faces_highlight_and_boolean_operations() {
+        let _kernel = kernel();
+
+        // 1. Подсветка боковых граней бобышки и выреза.
+        let mut p1 = TestPart::default();
+        let sk_b = p1.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 20.0, 20.0)])));
+        let boss_id = p1.add(
+            "Бобышка",
+            FeatureKind::Boss { sketch: sk_b, depth: 10.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane },
+        );
+        let sk_c = p1.add(
+            "Эскиз выреза",
+            FeatureKind::Sketch(Sketch::new(Plane::TOP.shifted(10.0), vec![rect(6.0, 6.0, 8.0, 8.0)])),
+        );
+        let cut_id = p1.add(
+            "Вырез",
+            FeatureKind::Cut {
+                sketch: sk_c,
+                depth: 10.0,
+                through_all: true,
+                flip: false,
+                both: false,
+                through_all2: false,
+                depth2: 0.0,
+                start: ExtrudeStart::SketchPlane,
+            },
+        );
+        let shape1 = p1.rebuild(None).unwrap();
+        let mesh1 = RenderMesh::from_shape(&shape1);
+        let (boss_faces, is_cut_b) = p1.feature_side_faces(boss_id, &mesh1).unwrap();
+        let (cut_faces, is_cut_c) = p1.feature_side_faces(cut_id, &mesh1).unwrap();
+        assert!(!is_cut_b && is_cut_c);
+        assert_eq!(boss_faces.len(), 4, "у прямоугольной бобышки 4 боковых грани");
+        assert_eq!(cut_faces.len(), 4, "у сквозного прямоугольного выреза 4 боковых грани");
+        assert!(boss_faces.iter().all(|f| !cut_faces.contains(f)));
+
+        // 2. Булевы операции: пересечение, вычитание, сложение + импортированное тело со смещением.
+        let make_two = || {
+            let mut p = TestPart::default();
+            let s1 = p.add("Эскиз1", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 20.0, 20.0)])));
+            p.add(
+                "База",
+                FeatureKind::Boss { sketch: s1, depth: 10.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane },
+            );
+            let s2 = p.add("Эскиз2", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(10.0, 10.0, 20.0, 20.0)])));
+            let b2 = p.add(
+                "Инструмент",
+                FeatureKind::Boss { sketch: s2, depth: 10.0, flip: false, both: false, depth2: 0.0, separate: true, start: ExtrudeStart::SketchPlane },
+            );
+            (p, b2)
+        };
+
+        // Пересечение [0..20]x[0..20] и [10..30]x[10..30] -> [10..20]x[10..20].
+        let (mut p_int, tool_int) = make_two();
+        p_int.add(
+            "Пересечение",
+            FeatureKind::Boolean { op: BooleanOp::Intersect, target: None, tool: tool_int, separate: false },
+        );
+        let mesh_int = RenderMesh::from_shape(&p_int.rebuild(None).unwrap());
+        let (lo, hi) = mesh_int.bounds.unwrap();
+        assert!((lo.x - 10.0).abs() < 0.05 && (hi.x - 20.0).abs() < 0.05, "intersect bounds {lo:?}..{hi:?}");
+        assert!((lo.y - 10.0).abs() < 0.05 && (hi.y - 20.0).abs() < 0.05, "intersect bounds {lo:?}..{hi:?}");
+
+        // Вычитание [10..30]x[10..30] из [0..20]x[0..20].
+        let (mut p_sub, tool_sub) = make_two();
+        p_sub.add(
+            "Вычитание",
+            FeatureKind::Boolean { op: BooleanOp::Subtract, target: None, tool: tool_sub, separate: false },
+        );
+        let mesh_sub = RenderMesh::from_shape(&p_sub.rebuild(None).unwrap());
+        assert!(mesh_sub.pick_hit(DVec3::new(15.0, 15.0, -5.0), DVec3::Z).is_none());
+        assert!(mesh_sub.pick_hit(DVec3::new(5.0, 5.0, -5.0), DVec3::Z).is_some());
+
+        // Сложение + импортированная деталь, смещённая по X на +50 мм.
+        let (mut p_uni, tool_uni) = make_two();
+        p_uni.add(
+            "Сложение",
+            FeatureKind::Boolean { op: BooleanOp::Union, target: None, tool: tool_uni, separate: false },
+        );
+        let mut sub_part = Part::default();
+        let sub_sk = sub_part.add("S", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 10.0, 10.0)])));
+        sub_part.add(
+            "B",
+            FeatureKind::Boss { sketch: sub_sk, depth: 10.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane },
+        );
+        p_uni.add(
+            "Импорт",
+            FeatureKind::ImportBody {
+                part: Box::new(sub_part),
+                offset: [50.0, 0.0, 0.0],
+                rotate_deg: [0.0; 3],
+            },
+        );
+        let mesh_uni = RenderMesh::from_shape(&p_uni.rebuild(None).unwrap());
+        let (lo_u, hi_u) = mesh_uni.bounds.unwrap();
+        assert!((lo_u.x - 0.0).abs() < 0.05 && (hi_u.x - 60.0).abs() < 0.05, "union+import {lo_u:?}..{hi_u:?}");
+        assert!((hi_u.y - 30.0).abs() < 0.05, "union+import {lo_u:?}..{hi_u:?}");
+    }
+
+    #[test]
+    fn helix_on_circle_and_profile_along_other_sketch_axis() {
+        let _kernel = kernel();
+        let axis_seg = |x1, y1, x2, y2| SketchShape::Path {
+            points: vec![
+                PathPoint { x: x1, y: y1, construction: true, ..Default::default() },
+                PathPoint::new(DVec2::new(x2, y2)),
+            ],
+            closed: false,
+        };
+
+        // 1. Спираль на окружности (Эскиз 1) вдоль вертикальной оси, заданной на другом эскизе (Эскиз 2).
+        let mut p1 = TestPart::default();
+        let sk_circle = p1.add(
+            "Окружность",
+            FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![SketchShape::Circle { cx: 0.0, cy: 0.0, r: 15.0 }])),
+        );
+        let sk_axis = p1.add(
+            "Эскиз-ось",
+            FeatureKind::Sketch(Sketch::new(Plane::FRONT, vec![axis_seg(0.0, 0.0, 0.0, 40.0)])),
+        );
+        let helix_id = p1.add(
+            "Спираль",
+            FeatureKind::Helix {
+                sketch: sk_circle,
+                axis: HelixAxis::OtherSketchSegment(sk_axis, 0, 0),
+                mode: HelixMode::OnCircle,
+                pitch: 10.0,
+                turns: 3.0,
+                section_diameter: 3.0,
+                flip: false,
+                left_hand: false,
+                cut: false,
+                separate: false,
+            },
+        );
+        let shape1 = p1.rebuild(None).unwrap();
+        assert!(p1.feature(helix_id).unwrap().error.is_none(), "{:?}", p1.feature(helix_id).unwrap().error);
+        let mesh1 = RenderMesh::from_shape(&shape1);
+        assert_eq!(mesh1.torn_edges(), 0, "спираль должна быть полностью замкнутой");
+        let (lo, hi) = mesh1.bounds.unwrap();
+        assert!((lo.x + 16.5).abs() < 0.25 && (hi.x - 16.5).abs() < 0.25, "x bounds {lo:?}..{hi:?}");
+        assert!((lo.y + 16.5).abs() < 0.25 && (hi.y - 16.5).abs() < 0.25, "y bounds {lo:?}..{hi:?}");
+        assert!((lo.z + 1.5).abs() < 0.3 && (hi.z - 31.5).abs() < 0.3, "z bounds {lo:?}..{hi:?}");
+
+        // 2. Наклон оси в Эскизе 2 должен автоматически перестроить спираль вдоль наклонной оси.
+        if let Some(sk) = p1.sketch_mut(sk_axis) {
+            sk.shapes[0] = axis_seg(0.0, 0.0, 20.0, 35.0);
+        }
+        let shape_tilted = p1.rebuild(None).unwrap();
+        let mesh_tilted = RenderMesh::from_shape(&shape_tilted);
+        assert_eq!(mesh_tilted.torn_edges(), 0);
+        let (_, hi_t) = mesh_tilted.bounds.unwrap();
+        assert!(hi_t.x > 25.0, "при наклоне оси спираль должна уйти в +X: {hi_t:?}");
+
+        // 3. Режим Profile + вырез (винтовая канавка на цилиндре) с осью на другом эскизе.
+        let mut p2 = TestPart::default();
+        let sk_cyl = p2.add(
+            "Цилиндр",
+            FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![SketchShape::Circle { cx: 0.0, cy: 0.0, r: 20.0 }])),
+        );
+        p2.add(
+            "Бобышка",
+            FeatureKind::Boss { sketch: sk_cyl, depth: 26.0, flip: false, both: false, depth2: 0.0, separate: false, start: ExtrudeStart::SketchPlane },
+        );
+        let sk_prof = p2.add(
+            "Сечение витка",
+            FeatureKind::Sketch(Sketch::new(Plane::FRONT, vec![SketchShape::Circle { cx: 20.0, cy: 4.0, r: 2.0 }])),
+        );
+        let sk_ax2 = p2.add(
+            "Ось выреза",
+            FeatureKind::Sketch(Sketch::new(Plane::RIGHT, vec![axis_seg(0.0, 0.0, 0.0, 26.0)])),
+        );
+        let thread_id = p2.add(
+            "Резьба",
+            FeatureKind::Helix {
+                sketch: sk_prof,
+                axis: HelixAxis::OtherSketchSegment(sk_ax2, 0, 0),
+                mode: HelixMode::Profile,
+                pitch: 8.0,
+                turns: 2.0,
+                section_diameter: 3.0,
+                flip: false,
+                left_hand: false,
+                cut: true,
+                separate: false,
+            },
+        );
+        let shape2 = p2.rebuild(None).unwrap();
+        assert!(p2.feature(thread_id).unwrap().error.is_none(), "{:?}", p2.feature(thread_id).unwrap().error);
+        let mesh2 = RenderMesh::from_shape(&shape2);
+        assert_eq!(mesh2.torn_edges(), 0, "резьба (спиральный вырез) должна быть замкнутой");
+    }
+
+    #[test]
+    fn sweep_profile_along_other_sketch_path() {
+        let _kernel = kernel();
+
+        // 1. Круглый профиль на плоскости FRONT вдоль S-образной кривой Безье на плоскости TOP.
+        let mut p1 = TestPart::default();
+        let sk_prof = p1.add(
+            "Профиль",
+            FeatureKind::Sketch(Sketch::new(Plane::FRONT, vec![SketchShape::Circle { cx: 0.0, cy: 0.0, r: 4.0 }])),
+        );
+        let bezier_path = |end_x: f64, end_y: f64| SketchShape::Path {
+            points: vec![
+                PathPoint { x: 0.0, y: 0.0, out_vec: [0.0, 12.0], ..Default::default() },
+                PathPoint { x: end_x, y: end_y, in_vec: [-end_x * 0.4, 0.0], ..Default::default() },
+            ],
+            closed: false,
+        };
+        let sk_path = p1.add(
+            "Траектория",
+            FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![bezier_path(30.0, 20.0)])),
+        );
+        let sw_id = p1.add(
+            "По траектории",
+            FeatureKind::Sweep {
+                sketch: sk_prof,
+                path_sketch: sk_path,
+                path_shape: 0,
+                frenet: false,
+                cut: false,
+                separate: false,
+            },
+        );
+        let sh1 = p1.rebuild(None).unwrap();
+        assert!(p1.feature(sw_id).unwrap().error.is_none(), "{:?}", p1.feature(sw_id).unwrap().error);
+        let mesh1 = RenderMesh::from_shape(&sh1);
+        assert_eq!(mesh1.torn_edges(), 0, "тело по траектории Безье должно быть замкнутым");
+        let (lo, hi) = mesh1.bounds.unwrap();
+        assert!(lo.z < -3.5 && hi.z > 3.5 && hi.x > 29.5 && hi.y > 19.5, "sweep bounds {lo:?}..{hi:?}");
+
+        // Изменение конечной точки траектории на другом эскизе должно перестроить протяжку.
+        if let Some(sk) = p1.sketch_mut(sk_path) {
+            sk.shapes[0] = bezier_path(45.0, 25.0);
+        }
+        let mesh1_moved = RenderMesh::from_shape(&p1.rebuild(None).unwrap());
+        assert_eq!(mesh1_moved.torn_edges(), 0);
+        assert!(mesh1_moved.bounds.unwrap().1.x > 44.5);
+
+        // 2. Полый прямоугольный профиль (с отверстием) вдоль дуги окружности на другом эскизе.
+        let mut p2 = TestPart::default();
+        let sk_prof2 = p2.add(
+            "Профиль с отверстием",
+            FeatureKind::Sketch(Sketch::new(
+                Plane::FRONT,
+                vec![rect(-5.0, -5.0, 10.0, 10.0), rect(-2.5, -2.5, 5.0, 5.0)],
+            )),
+        );
+        let arc_path = SketchShape::Path {
+            points: vec![
+                PathPoint { x: 0.0, y: 0.0, bulge: -(std::f64::consts::FRAC_PI_8).tan(), ..Default::default() },
+                PathPoint::new(DVec2::new(30.0, 30.0)),
+            ],
+            closed: false,
+        };
+        let sk_path2 = p2.add("Путь-дуга", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![arc_path])));
+        let sw2 = p2.add(
+            "Труба",
+            FeatureKind::Sweep {
+                sketch: sk_prof2,
+                path_sketch: sk_path2,
+                path_shape: 0,
+                frenet: false,
+                cut: false,
+                separate: false,
+            },
+        );
+        let sh2 = p2.rebuild(None).unwrap();
+        assert!(p2.feature(sw2).unwrap().error.is_none(), "{:?}", p2.feature(sw2).unwrap().error);
+        let mesh2 = RenderMesh::from_shape(&sh2);
+        assert_eq!(mesh2.torn_edges(), 0, "полая труба по дуге должна быть замкнутой");
+        // В центре входа (0, 0, 0) отверстие открыто (луч уходит вглубь трубы до поворота > 8 мм),
+        // а через стенку (4, 0, 0) попадает прямо в передний торец на t = 5.0 мм.
+        let (_, t_hole) = mesh2.pick_hit(DVec3::new(0.0, -5.0, 0.0), DVec3::Y).unwrap();
+        assert!(t_hole > 8.0, "ожидался открытый просвет на входе трубы, t_hole = {t_hole}");
+        let (_, t_wall) = mesh2.pick_hit(DVec3::new(4.0, -5.0, 0.0), DVec3::Y).unwrap();
+        assert!((t_wall - 5.0).abs() < 0.2, "ожидался торец стенки в y=0 (t=5), t_wall = {t_wall}");
+    }
+
+    #[test]
+    fn revolve_other_sketch_axis_and_intersecting_nested_contours() {
+        let _kernel = kernel();
+        let axis_seg = |x1, y1, x2, y2| SketchShape::Path {
+            points: vec![
+                PathPoint { x: x1, y: y1, construction: true, ..Default::default() },
+                PathPoint::new(DVec2::new(x2, y2)),
+            ],
+            closed: false,
+        };
+
+        // 1. Пересекающиеся и вложенный контуры на Plane::FRONT + ось вращения на Plane::RIGHT (другой эскиз).
+        let mut p1 = TestPart::default();
+        let sk_prof = p1.add(
+            "Профили",
+            FeatureKind::Sketch(Sketch::new(
+                Plane::FRONT,
+                vec![
+                    rect(10.0, 0.0, 20.0, 20.0),  // [10..30, 0..20]
+                    rect(20.0, 10.0, 20.0, 20.0), // [20..40, 10..30] (пересекает первый!)
+                    rect(12.0, 2.0, 6.0, 6.0),    // вложенный в первый контур [12..18, 2..8]
+                ],
+            )),
+        );
+        let sk_axis = p1.add(
+            "Ось на другом эскизе",
+            FeatureKind::Sketch(Sketch::new(Plane::RIGHT, vec![axis_seg(0.0, 0.0, 0.0, 35.0)])),
+        );
+        let rev_id = p1.add(
+            "Вращение",
+            FeatureKind::Revolve {
+                sketch: sk_prof,
+                angle: 360.0,
+                axis: RevolveAxis::OtherSketchSegment(sk_axis, 0, 0),
+                flip: false,
+                separate: false,
+            },
+        );
+        let sh1 = p1.rebuild(None).unwrap();
+        assert!(p1.feature(rev_id).unwrap().error.is_none(), "{:?}", p1.feature(rev_id).unwrap().error);
+        let mesh1 = RenderMesh::from_shape(&sh1);
+        assert_eq!(mesh1.torn_edges(), 0, "вращение пересекающихся и вложенных контуров должно быть замкнутым");
+        let (lo, hi) = mesh1.bounds.unwrap();
+        assert!((lo.x + 40.0).abs() < 0.2 && (hi.x - 40.0).abs() < 0.2, "bounds {lo:?}..{hi:?}");
+        assert!((lo.z - 0.0).abs() < 0.1 && (hi.z - 30.0).abs() < 0.1, "bounds {lo:?}..{hi:?}");
+        // Вложенное отверстие [12..18, 2..8] образует внутреннюю кольцевую полость:
+        // луч изнутри полости (15, 0, 5) вверх (+Z) бьёт в потолок полости на z = 8 (t = 3.0).
+        let (_, t_cavity) = mesh1.pick_hit(DVec3::new(15.0, 0.0, 5.0), DVec3::Z).unwrap();
+        assert!((t_cavity - 3.0).abs() < 0.1, "ожидался потолок полости на z=8 (t=3), t={t_cavity}");
+        assert!(mesh1.pick_hit(DVec3::new(25.0, -50.0, 15.0), DVec3::Y).is_some());
+
+        // Заполняем ВСЕ элементарные области (включая вложенную) — полость внутри исчезает, потолок на z = 20 (t = 15).
+        p1.sketch_mut(sk_prof).unwrap().set_all_regions(rev_id, true);
+        let mesh_all = RenderMesh::from_shape(&p1.rebuild(None).unwrap());
+        assert_eq!(mesh_all.torn_edges(), 0);
+        let (_, t_solid) = mesh_all.pick_hit(DVec3::new(15.0, 0.0, 5.0), DVec3::Z).unwrap();
+        assert!((t_solid - 15.0).abs() < 0.1, "при заполнении всех областей потолок на z=20 (t=15), t={t_solid}");
+
+        // Выбираем только область пересечения двух прямоугольников [20..30, 10..20] —
+        // вращаться должен только тор с сечением R∈[20..30], z∈[10..20].
+        p1.sketch_mut(sk_prof).unwrap().set_region_anchors(rev_id, vec![DVec2::new(25.0, 15.0)]);
+        let mesh_only = RenderMesh::from_shape(&p1.rebuild(None).unwrap());
+        assert_eq!(mesh_only.torn_edges(), 0);
+        let (lo_o, hi_o) = mesh_only.bounds.unwrap();
+        assert!((lo_o.x + 30.0).abs() < 0.2 && (hi_o.x - 30.0).abs() < 0.2, "only intersection {lo_o:?}..{hi_o:?}");
+        assert!((lo_o.z - 10.0).abs() < 0.2 && (hi_o.z - 20.0).abs() < 0.2, "only intersection {lo_o:?}..{hi_o:?}");
+
+        // 2. Трёхуровневая вложенность: внешнее кольцо (depth 0) + зазор (depth 1) + внутреннее кольцо-остров (depth 2).
+        let mut p2 = TestPart::default();
+        let sk_nest = p2.add(
+            "Вложенные",
+            FeatureKind::Sketch(Sketch::new(
+                Plane::FRONT,
+                vec![
+                    rect(10.0, 0.0, 30.0, 30.0),  // [10..40, 0..30]
+                    rect(15.0, 5.0, 20.0, 20.0),  // [15..35, 5..25]
+                    rect(20.0, 10.0, 10.0, 10.0), // [20..30, 10..20]
+                ],
+            )),
+        );
+        p2.add(
+            "Вращение",
+            FeatureKind::Revolve {
+                sketch: sk_nest,
+                angle: 360.0,
+                axis: RevolveAxis::SketchY,
+                flip: false,
+                separate: false,
+            },
+        );
+        let mesh2 = RenderMesh::from_shape(&p2.rebuild(None).unwrap());
+        assert_eq!(mesh2.torn_edges(), 0);
+        // R=12,z=15 (внешнее тело, depth 0) и R=25,z=15 (остров, depth 2) сплошные;
+        // между ними на R=17,z=15 кольцевой зазор (depth 1): луч из (17, 0, 15) вверх упирается в потолок зазора на z=25 (t=10).
+        let (_, t_gap) = mesh2.pick_hit(DVec3::new(17.0, 0.0, 15.0), DVec3::Z).unwrap();
+        assert!((t_gap - 10.0).abs() < 0.1, "ожидался потолок кольцевого зазора на z=25 (t=10), t={t_gap}");
+        let (_, t_island) = mesh2.pick_hit(DVec3::new(25.0, 0.0, 15.0), DVec3::Z).unwrap();
+        assert!((t_island - 5.0).abs() < 0.1, "ожидался верх острова на z=20 (t=5), t={t_island}");
+    }
+
+    #[test]
+    fn boss_with_tiny_open_gap_snaps_and_extrudes_with_hole() {
+        let mut part = TestPart::default();
+        let sk = part.add(
+            "Эскиз1",
+            FeatureKind::Sketch(Sketch::new(
+                Plane::FRONT,
+                vec![
+                    SketchShape::Circle { cx: 0.0, cy: 20.0, r: 2.5 },
+                    SketchShape::Path {
+                        closed: false,
+                        points: vec![
+                            PathPoint { x: -11.022154354180223, y: 20.051252366155424, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: -51.86447712696497, y: 37.27933563617515, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: -73.86447712696493, y: 38.27933563617515, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: -73.86447712696493, y: 46.27933563617515, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: -45.86447712696497, y: 46.27933563617515, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 5.4929656599492365, y: 41.341119983587234, bulge: 0.05363862922691505, ..Default::default() },
+                            PathPoint { x: 6.7765174385254605, y: 41.35564451301926, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 48.13552287303503, y: 46.27933563617515, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 63.13552287303503, y: 46.27933563617515, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 62.13552287303503, y: 36.27933563617515, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 58.13552287303503, y: 36.27933563617515, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 56.13552287303503, y: 41.27933563617515, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 10.977845645819777, y: 20.051252366155424, bulge: 0.0, ..Default::default() },
+                        ],
+                    },
+                    SketchShape::Path {
+                        closed: false,
+                        points: vec![
+                            PathPoint { x: -11.022154354180223, y: 20.051252366155424, bulge: 1.0046701795088715, ..Default::default() },
+                            PathPoint { x: 11.022153390352443, y: 20.051459226118613, bulge: 0.0, ..Default::default() },
+                        ],
+                    },
+                ],
+            )),
+        );
+        let boss_id = part.add(
+            "Бобышка",
+            FeatureKind::Boss {
+                sketch: sk,
+                depth: 10.0,
+                flip: false,
+                both: false,
+                depth2: 0.0,
+                separate: false,
+                start: ExtrudeStart::SketchPlane,
+            },
+        );
+        let shape = part.rebuild(None).unwrap();
+        assert!(part.feature(boss_id).unwrap().error.is_none());
+        let mesh = RenderMesh::from_shape(&shape);
+        assert_eq!(mesh.torn_edges(), 0);
+        let (bmin, bmax) = mesh.bounds.unwrap();
+        assert!(bmin.x < -70.0 && bmax.x > 60.0, "ожидался полный контур по X: {bmin:?}..{bmax:?}");
+        // В центре окружности (0, y, 20) — сквозное отверстие диаметром 5 мм
+        assert!(mesh.pick_hit(DVec3::new(0.0, 20.0, 20.0), -DVec3::Y).is_none());
+        // В теле внешнего контура (например в районе правого крыла x=55, z=43) — материал бобышки (вытяжка по -Y на 10 мм)
+        assert!(mesh.pick_hit(DVec3::new(55.0, 20.0, 43.0), -DVec3::Y).is_some());
+    }
+
+    #[test]
+    fn boss_joined_arc_and_tangent_arc_contour_is_closed_and_properly_oriented() {
+        let mut part = TestPart::default();
+        let sk = part.add(
+            "Эскиз1",
+            FeatureKind::Sketch(Sketch::new(
+                Plane::FRONT,
+                vec![
+                    SketchShape::Circle { cx: 0.0, cy: 20.0, r: 2.5 },
+                    SketchShape::Path {
+                        closed: false,
+                        points: vec![
+                            PathPoint { x: -11.02132696204008, y: 20.050295069760093, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: -51.86364973482484, y: 37.27837833977985, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: -73.86364973482482, y: 38.27837833977985, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: -73.86364973482482, y: 46.27837833977985, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: -45.86364973482484, y: 46.27837833977985, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 5.49379305208938, y: 41.340162687191935, bulge: 0.05363862922691505, ..Default::default() },
+                            PathPoint { x: 6.777344830665604, y: 41.35468721662396, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 48.13635026517516, y: 46.27837833977985, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 63.13635026517516, y: 46.27837833977985, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 62.13635026517516, y: 36.27837833977985, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 58.13635026517516, y: 36.27837833977985, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 56.13635026517516, y: 41.27837833977985, bulge: 0.0, ..Default::default() },
+                            PathPoint { x: 10.97867303795992, y: 20.050295069760093, bulge: 0.0, ..Default::default() },
+                        ],
+                    },
+                    SketchShape::Path {
+                        closed: false,
+                        points: vec![
+                            PathPoint { x: -11.02132696204008, y: 20.050295069760093, bulge: 0.8269966911957187, ..Default::default() },
+                            PathPoint { x: 10.97867303795992, y: 20.050295069760093, bulge: 0.0, ..Default::default() },
+                        ],
+                    },
+                ],
+            )),
+        );
+        let boss_id = part.add(
+            "Бобышка",
+            FeatureKind::Boss {
+                sketch: sk,
+                depth: 10.0,
+                flip: false,
+                both: false,
+                depth2: 0.0,
+                separate: false,
+                start: ExtrudeStart::SketchPlane,
+            },
+        );
+        part.sketch_mut(sk).unwrap().set_region_anchors(boss_id, vec![DVec2::new(-10.590396859593959, 39.65493205105997)]);
+        let shape = part.rebuild(None).unwrap();
+        assert!(part.feature(boss_id).unwrap().error.is_none());
+        let mesh = RenderMesh::from_shape(&shape);
+        assert_eq!(mesh.torn_edges(), 0, "оболочка бобышки не должна иметь разорванных рёбер");
+        assert_eq!(mesh.faces.len(), 16, "ожидались 13 боковых граней + 2 торца + 1 отверстие");
+        // Передний торец (y=0) смотрит наружу (+Y), задний (y=-10) — наружу (-Y).
+        assert!(mesh.faces.iter().any(|f| f.origin.y.abs() < 1e-4 && f.normal.y > 0.99));
+        assert!(mesh.faces.iter().any(|f| (f.origin.y + 10.0).abs() < 1e-4 && f.normal.y < -0.99));
+        // Верхняя полка (z≈46.28) смотрит вверх (+Z), нижняя дуга — вниз (-Z).
+        assert!(mesh.faces.iter().any(|f| (f.origin.z - 46.278).abs() < 0.01 && f.normal.z > 0.99));
+        assert!(mesh.faces.iter().any(|f| f.origin.z < 16.0 && f.normal.z < 0.0));
+        // Сквозное отверстие (0, y, 20) не перекрыто.
+        assert!(mesh.pick_hit(DVec3::new(0.0, 20.0, 20.0), -DVec3::Y).is_none());
+    }
+
+    #[test]
+    fn boss_and_cut_start_offset_and_up_to_vertex() {
+        let _kernel = kernel();
+        // 1. Бобышка со смещением стартовой плоскости на +10 мм и вырез со смещением -5 мм от вершины.
+        let mut p1 = TestPart::default();
+        let sk_base = p1.add("Эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(0.0, 0.0, 20.0, 20.0)])));
+        p1.add(
+            "База",
+            FeatureKind::Boss {
+                sketch: sk_base,
+                depth: 12.0,
+                flip: false,
+                both: false,
+                depth2: 0.0,
+                separate: false,
+                start: ExtrudeStart::SketchPlane,
+            },
+        );
+        // Эскиз лежит на z=0 (Plane::TOP), но бобышка строится от вершины (20, 20, 12) вверх на 8 мм -> z ∈ [12..20].
+        let sk_top = p1.add("Верх", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(4.0, 4.0, 12.0, 12.0)])));
+        let boss_v = p1.add(
+            "Бобышка от вершины",
+            FeatureKind::Boss {
+                sketch: sk_top,
+                depth: 8.0,
+                flip: false,
+                both: false,
+                depth2: 0.0,
+                separate: false,
+                start: ExtrudeStart::Vertex(Some(DVec3::new(20.0, 20.0, 12.0))),
+            },
+        );
+        let mesh1 = RenderMesh::from_shape(&p1.rebuild(None).unwrap());
+        assert_eq!(mesh1.torn_edges(), 0);
+        let (lo1, hi1) = mesh1.bounds.unwrap();
+        assert!((lo1.z - 0.0).abs() < 0.05 && (hi1.z - 20.0).abs() < 0.05, "z bounds {lo1:?}..{hi1:?}");
+        let (side_faces, _) = p1.feature_side_faces(boss_v, &mesh1).unwrap();
+        assert_eq!(side_faces.len(), 4, "должны подсвечиваться 4 боковые грани смещённой бобышки");
+
+        // Вырез от эскиза z=0 со смещением на +14 мм (z=14) вниз на 6 мм (z ∈ [8..14]) — верх z=20 и низ z=0 остаются целыми.
+        let sk_cut = p1.add("Вырез-эскиз", FeatureKind::Sketch(Sketch::new(Plane::TOP, vec![rect(8.0, 8.0, 4.0, 4.0)])));
+        let cut_off = p1.add(
+            "Вырез со смещением",
+            FeatureKind::Cut {
+                sketch: sk_cut,
+                depth: 6.0,
+                through_all: false,
+                flip: false,
+                both: false,
+                through_all2: false,
+                depth2: 0.0,
+                start: ExtrudeStart::Offset(14.0),
+            },
+        );
+        let mesh2 = RenderMesh::from_shape(&p1.rebuild(None).unwrap());
+        assert_eq!(mesh2.torn_edges(), 0);
+        // Луч из (10, 10, 11) (внутри внутренней полости выреза z∈[8..14]) вверх упирается в потолок выреза на z=14 (t=3).
+        let (_, t_ceil) = mesh2.pick_hit(DVec3::new(10.0, 10.0, 11.0), DVec3::Z).unwrap();
+        assert!((t_ceil - 3.0).abs() < 0.1, "ожидался потолок полости на z=14 (t=3), t={t_ceil}");
+        // И дно полости на z=8 (t=3 вниз).
+        let (_, t_floor) = mesh2.pick_hit(DVec3::new(10.0, 10.0, 11.0), -DVec3::Z).unwrap();
+        assert!((t_floor - 3.0).abs() < 0.1, "ожидалось дно полости на z=8 (t=3), t={t_floor}");
+        // Снаружи на (10, 10, 25) бьёт в крышу на z=20 (t=5).
+        let (_, t_roof) = mesh2.pick_hit(DVec3::new(10.0, 10.0, 25.0), -DVec3::Z).unwrap();
+        assert!((t_roof - 5.0).abs() < 0.1, "крыша на z=20 должна остаться целой, t={t_roof}");
+        let (cut_faces, is_cut) = p1.feature_side_faces(cut_off, &mesh2).unwrap();
+        assert!(is_cut && cut_faces.len() == 4, "должны подсвечиваться 4 боковые грани смещённого выреза");
+
+        // Вырез до вершины (0, 0, 16) насквозь вверх (flip=true): прорезает верх [16..20], оставляя [0..16] нетронутым.
+        let FeatureKind::Cut { through_all, flip, start, .. } = &mut p1.feature_mut(cut_off).unwrap().kind else { panic!() };
+        *through_all = true;
+        *flip = true;
+        *start = ExtrudeStart::Vertex(Some(DVec3::new(0.0, 0.0, 16.0)));
+        let mesh3 = RenderMesh::from_shape(&p1.rebuild(None).unwrap());
+        assert_eq!(mesh3.torn_edges(), 0);
+        let (_, t_pocket) = mesh3.pick_hit(DVec3::new(10.0, 10.0, 25.0), -DVec3::Z).unwrap();
+        assert!((t_pocket - 9.0).abs() < 0.1, "вырез от вершины z=16 вверх должен оставить дно на z=16 (t=9), t={t_pocket}");
+
+        // Неуказанная вершина даёт понятную ошибку, а не панику.
+        if let FeatureKind::Cut { start, .. } = &mut p1.feature_mut(cut_off).unwrap().kind {
+            *start = ExtrudeStart::Vertex(None);
+        }
+        p1.rebuild(None);
+        assert!(p1.feature(cut_off).unwrap().error.is_some());
     }
 }

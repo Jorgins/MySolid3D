@@ -1,10 +1,12 @@
 //! Разбиение не-конструкционных кривых эскиза на минимальные замкнутые ограниченные области (2D planar arrangement).
 //! Поддерживает пересекающиеся отрезки, дуги, прямоугольники и окружности, а также вложенные «кольца» и «острова».
 
-use super::shape::{arc_center, arc_radius, point_in_polygon, Plane, SketchShape, MIN_SIZE};
+use super::shape::{
+    arc_center, arc_radius, bulge_through, cubic_points, is_bezier_seg, point_in_polygon, Plane, SketchShape, MIN_SIZE,
+};
 use super::Sketch;
 use glam::DVec2;
-use opencascade::primitives::{Edge, Wire};
+use opencascade::primitives::{Edge, EdgeConnection, Wire};
 use std::f64::consts::{PI, TAU};
 
 const WELD_EPS: f64 = 1e-4;
@@ -89,7 +91,15 @@ impl SketchRegion {
         if edges.is_empty() {
             return Err("пустой контур области".into());
         }
-        Ok(Wire::from_edges(edges.iter()))
+        // Порог сшивки графа (`WELD_EPS = 1e-4` мм) и тригонометрия дуг могут давать расхождение концов
+        // больше `1e-7` мм, при котором `Wire::from_edges` разрывает контур.
+        if edges.len() == 1 {
+            return Ok(Wire::from_edges(edges.iter()));
+        }
+        Ok(Wire::from_unordered_edges(
+            edges.iter(),
+            EdgeConnection::Fuzzy { tolerance: WELD_EPS * 5.0 },
+        ))
     }
 }
 
@@ -373,11 +383,27 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                     if points[i].construction {
                         continue;
                     }
-                    let (a, b, bulge) = (points[i].pos(), points[(i + 1) % n].pos(), points[i].bulge);
+                    let next_pt = &points[(i + 1) % n];
+                    let (a, b, bulge) = (points[i].pos(), next_pt.pos(), points[i].bulge);
                     if (b - a).length() < 1e-6 {
                         continue;
                     }
-                    if bulge.abs() < 1e-9 {
+                    if is_bezier_seg(&points[i], next_pt) {
+                        let mut pts = vec![a];
+                        cubic_points(
+                            a,
+                            a + points[i].out_handle(),
+                            b + next_pt.in_handle(),
+                            b,
+                            24,
+                            &mut pts,
+                        );
+                        for w in pts.windows(2) {
+                            if (w[1] - w[0]).length() >= 1e-6 {
+                                prims.push(Prim::Line(w[0], w[1]));
+                            }
+                        }
+                    } else if bulge.abs() < 1e-9 {
                         prims.push(Prim::Line(a, b));
                     } else {
                         let center = arc_center(a, b, bulge);
@@ -492,6 +518,15 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
 
     for (i, p) in prims.iter().enumerate() {
         let mut ts = std::mem::take(&mut splits[i]);
+        if matches!(p, Prim::Line(..) | Prim::Arc { .. }) {
+            let mut filtered = vec![0.0, 1.0];
+            for t in ts {
+                if t > PARAM_EPS && t < 1.0 - PARAM_EPS {
+                    filtered.push(t);
+                }
+            }
+            ts = filtered;
+        }
         ts.sort_by(|a, b| a.total_cmp(b));
         ts.dedup_by(|a, b| (*a - *b).abs() < PARAM_EPS);
         match *p {
@@ -597,6 +632,66 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
             other => other,
         };
         edges.push(GraphEdge { u, v, seg, alive: true });
+    }
+
+    // Если два открытых конца контуров (вершины степени 1) сходятся почти вплотную (<= 0.2 мм),
+    // например из-за неточности привязки/округления, сшиваем их в одну общую вершину.
+    const SNAP_OPEN_ENDS: f64 = 0.2;
+    loop {
+        let mut deg = vec![0usize; verts.len()];
+        for e in &edges {
+            deg[e.u] += 1;
+            deg[e.v] += 1;
+        }
+        let open: Vec<usize> = (0..verts.len()).filter(|&v| deg[v] == 1).collect();
+        let mut best: Option<(usize, usize, f64)> = None;
+        for (ia, &va) in open.iter().enumerate() {
+            for &vb in &open[ia + 1..] {
+                let d = (verts[va] - verts[vb]).length();
+                if d <= SNAP_OPEN_ENDS {
+                    let same_edge = edges.iter().any(|e| (e.u == va && e.v == vb) || (e.u == vb && e.v == va));
+                    if !same_edge && best.is_none_or(|(_, _, bd)| d < bd) {
+                        best = Some((va, vb, d));
+                    }
+                }
+            }
+        }
+        let Some((va, vb, _)) = best else { break };
+        let merged = (verts[va] + verts[vb]) * 0.5;
+        verts[va] = merged;
+        for e in &mut edges {
+            if e.u != va && e.v != va && e.u != vb && e.v != vb {
+                continue;
+            }
+            if e.u == vb {
+                e.u = va;
+            }
+            if e.v == vb {
+                e.v = va;
+            }
+            let pa = verts[e.u];
+            let pb = verts[e.v];
+            e.seg = match &e.seg {
+                RegionSeg::Line(..) => RegionSeg::Line(pa, pb),
+                &RegionSeg::Arc { center, r, a0, sweep } => {
+                    let pm = center + DVec2::new((a0 + sweep * 0.5).cos(), (a0 + sweep * 0.5).sin()) * r;
+                    let b = bulge_through(pa, pb, pm);
+                    if b.abs() < 1e-6 {
+                        RegionSeg::Line(pa, pb)
+                    } else {
+                        let nc = arc_center(pa, pb, b);
+                        let nr = (pa - nc).length();
+                        let na0 = (pa.y - nc.y).atan2(pa.x - nc.x);
+                        let na1 = (pb.y - nc.y).atan2(pb.x - nc.x);
+                        let am = (pm.y - nc.y).atan2(pm.x - nc.x);
+                        let sw_ccw = (na1 - na0).rem_euclid(TAU);
+                        let nsweep = if angle_in_arc(am, na0, sw_ccw).is_some() { sw_ccw } else { sw_ccw - TAU };
+                        RegionSeg::Arc { center: nc, r: nr, a0: na0, sweep: nsweep }
+                    }
+                }
+                other => other.clone(),
+            };
+        }
     }
 
     // Итеративно удаляем «висячие» вершины степени < 2 (открытые хвосты).
@@ -780,7 +875,7 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
 // ---------- инструмент «Обрезка» (Trim) ----------
 
 use super::constraints::{Dim, DimRef};
-use super::shape::{arc_mid, bulge_through, segment_distance, segment_points, PathPoint};
+use super::shape::{arc_mid, segment_distance, segment_points, PathPoint};
 
 fn prim_eval(prim: &Prim, t: f64) -> DVec2 {
     match *prim {
@@ -1081,7 +1176,7 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
             let bulge = (sweep / 4.0).tan();
             sketch.shapes[si] = SketchShape::Path {
                 points: vec![
-                    PathPoint { id: 0, x: p_start.x, y: p_start.y, bulge, construction: false },
+                    PathPoint { id: 0, x: p_start.x, y: p_start.y, bulge, ..Default::default() },
                     PathPoint::new(p_end),
                 ],
                 closed: false,
@@ -1169,7 +1264,7 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                 // Отрезается начало [0, t1], остаётся правый кусок [t1, 1].
                 let p_cut = prim_eval(&prim, t1);
                 let b_rem = sub_bulge(t1, 1.0);
-                let head = PathPoint { id: 0, x: p_cut.x, y: p_cut.y, bulge: b_rem, construction: orig_constr };
+                let head = PathPoint { id: 0, x: p_cut.x, y: p_cut.y, bulge: b_rem, construction: orig_constr, ..Default::default() };
                 if !closed && seg == 0 {
                     if let SketchShape::Path { points: ref mut pts, .. } = sketch.shapes[si] {
                         pts[0].x = p_cut.x;
@@ -1247,7 +1342,7 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
             let p2 = prim_eval(&prim, t1);
             let b1 = sub_bulge(0.0, t0);
             let b2 = sub_bulge(t1, 1.0);
-            let head = PathPoint { id: 0, x: p2.x, y: p2.y, bulge: b2, construction: orig_constr };
+            let head = PathPoint { id: 0, x: p2.x, y: p2.y, bulge: b2, construction: orig_constr, ..Default::default() };
             let tail = PathPoint::new(p1);
             if closed {
                 let mut out = Vec::with_capacity(n + 2);

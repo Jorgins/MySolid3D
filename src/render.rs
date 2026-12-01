@@ -13,11 +13,13 @@ layout(location = 3) in vec4 a_color;
 uniform mat4 u_view_proj;
 uniform mat3 u_normal_mat;
 out vec3 v_normal;
+out vec3 v_obj_n;
 flat out float v_face;
 flat out vec4 v_color;
 out vec3 v_pos;
 void main() {
     v_pos = a_pos;
+    v_obj_n = a_normal;
     v_normal = u_normal_mat * a_normal;
     v_face = a_face;
     v_color = a_color;
@@ -27,28 +29,86 @@ void main() {
 
 const MESH_FS: &str = r#"#version 330 core
 in vec3 v_normal;
+in vec3 v_obj_n;
 flat in float v_face;
 flat in vec4 v_color;
 in vec3 v_pos;
+uniform mat3 u_normal_mat;
 uniform sampler2D u_face_flags;
+uniform sampler2DArray u_mat_tex;
 uniform float u_alpha;
 // -1 — прозрачное тело (всё с u_alpha); 0 — непрозрачные материалы; 1 — стекло.
 uniform float u_pass;
 out vec4 o_color;
-float hash3(vec3 p) {
-    return fract(sin(dot(p, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
-}
 void main() {
     vec3 n = normalize(v_normal);
     if (!gl_FrontFacing) n = -n;
 
     vec3 base = v_color.rgb;
-    int mat = int(v_color.w + 0.5);
-    bool glass = mat == 2;
+    int style_id = int(v_color.w + 0.5);
+    int mat = style_id % 100;
+    float glow = float(style_id / 100) / 200.0;
+    bool glass = mat == 2 || mat == 10;
     if (u_pass > -0.5) {
         if (u_pass < 0.5 && glass) discard;
         if (u_pass > 0.5 && !glass) discard;
     }
+
+    // Трипланарное наложение бесшовной текстуры материала и микрорельефа (bump) по координатам детали.
+    vec3 tex_rgb = vec3(1.0);
+    if (!glass && mat != 11) {
+        float tex_scale = 0.045;
+        float bump_amp = 0.0;
+        if (mat == 0) { tex_scale = 0.080; bump_amp = 0.08; }
+        else if (mat == 1) { tex_scale = 0.045; bump_amp = 0.24; }
+        else if (mat == 3) { tex_scale = 0.032; bump_amp = 0.50; }
+        else if (mat == 4) { tex_scale = 0.028; bump_amp = 0.30; }
+        else if (mat == 5) { tex_scale = 0.055; bump_amp = 0.22; }
+        else if (mat == 6) { tex_scale = 0.038; bump_amp = 0.52; }
+        else if (mat == 7) { tex_scale = 0.025; bump_amp = 0.0; }
+        else if (mat == 8) { tex_scale = 0.075; bump_amp = 0.38; }
+        else if (mat == 9) { tex_scale = 0.045; bump_amp = 0.58; }
+        else if (mat == 12) { tex_scale = 0.065; bump_amp = 0.48; }
+        else if (mat == 13) { tex_scale = 0.055; bump_amp = 0.65; }
+        else if (mat == 14) { tex_scale = 0.060; bump_amp = 0.72; }
+
+        vec3 on = normalize(v_obj_n);
+        if (!gl_FrontFacing) on = -on;
+        vec3 tw = pow(abs(on), vec3(4.0));
+        tw /= max(tw.x + tw.y + tw.z, 1e-5);
+
+        vec2 uvx = v_pos.yz * tex_scale;
+        vec2 uvy = v_pos.xz * tex_scale;
+        vec2 uvz = v_pos.xy * tex_scale;
+        if (mat == 4) {
+            uvx = vec2(v_pos.z, v_pos.y * 0.45) * tex_scale;
+            uvy = vec2(v_pos.x, v_pos.z * 0.45) * tex_scale;
+            uvz = vec2(v_pos.x, v_pos.y * 0.45) * tex_scale;
+        }
+        float layer = float(clamp(mat, 0, 14));
+        vec4 tx = texture(u_mat_tex, vec3(uvx, layer));
+        vec4 ty = texture(u_mat_tex, vec3(uvy, layer));
+        vec4 tz = texture(u_mat_tex, vec3(uvz, layer));
+        tex_rgb = tx.rgb * tw.x + ty.rgb * tw.y + tz.rgb * tw.z;
+
+        if (bump_amp > 0.001) {
+            float eps = 1.0 / 256.0;
+            float dux = texture(u_mat_tex, vec3(uvx + vec2(eps, 0.0), layer)).a - tx.a;
+            float dvx = texture(u_mat_tex, vec3(uvx + vec2(0.0, eps), layer)).a - tx.a;
+            float duy = texture(u_mat_tex, vec3(uvy + vec2(eps, 0.0), layer)).a - ty.a;
+            float dvy = texture(u_mat_tex, vec3(uvy + vec2(0.0, eps), layer)).a - ty.a;
+            float duz = texture(u_mat_tex, vec3(uvz + vec2(eps, 0.0), layer)).a - tz.a;
+            float dvz = texture(u_mat_tex, vec3(uvz + vec2(0.0, eps), layer)).a - tz.a;
+            vec3 bx = (mat == 4) ? vec3(0.0, dvx, dux) : vec3(0.0, dux, dvx);
+            vec3 by = vec3(duy, 0.0, dvy);
+            vec3 bz = vec3(duz, dvz, 0.0);
+            vec3 bump_obj = (bx * tw.x + by * tw.y + bz * tw.z) * bump_amp * 5.0;
+            bump_obj -= on * dot(bump_obj, on);
+            n = normalize(n - u_normal_mat * bump_obj);
+        }
+    }
+    vec3 albedo = base * tex_rgb;
+
     // Полусферическая подсветка: небо сверху, тёплый отсвет снизу.
     vec3 ambient = mix(vec3(0.34, 0.32, 0.32), vec3(0.52, 0.55, 0.60), n.y * 0.5 + 0.5);
     vec3 key_dir = normalize(vec3(-0.45, 0.65, 0.62));
@@ -59,7 +119,7 @@ void main() {
     float spec = pow(max(dot(n, half_dir), 0.0), 60.0) * 0.22;
     float rim = pow(1.0 - max(n.z, 0.0), 3.0) * 0.16;
 
-    vec3 c = base * (ambient + key * 0.52 + fill * 0.24) + spec + rim * vec3(0.65, 0.78, 1.0);
+    vec3 c = albedo * (ambient + key * 0.52 + fill * 0.24) + spec + rim * vec3(0.65, 0.78, 1.0);
     float alpha = 1.0;
     // Условное окружение: тёмный низ, светлое небо и яркая полоса горизонта — по ним «отражается» металл.
     vec3 refl = reflect(vec3(0.0, 0.0, -1.0), n);
@@ -67,25 +127,86 @@ void main() {
         + vec3(0.55) * exp(-pow((refl.y - 0.08) * 7.0, 2.0));
     float fres = pow(1.0 - max(n.z, 0.0), 3.0);
     if (mat == 1) {
-        // Металл: почти нет рассеянного света, цвет — в отражении и ярком блике.
-        float hl = pow(max(dot(n, half_dir), 0.0), 45.0);
-        c = env * mix(base, vec3(1.0), 0.12) * 0.95 + base * (ambient + key * 0.5) * 0.07 + hl * 0.85;
-    } else if (glass) {
-        // Стекло: лёгкий оттенок, прозрачность растёт к краям (Френель), блик остаётся ярким.
+        // Шлифованный металл: отражения и блики с продольной риской.
+        float hl = pow(max(dot(n, half_dir), 0.0), 42.0);
+        c = env * mix(albedo, vec3(1.0), 0.12) * 0.95 + albedo * (ambient + key * 0.5) * 0.07 + hl * 0.85;
+    } else if (mat == 2) {
+        // Прозрачное стекло: лёгкий оттенок, прозрачность растёт к краям (Френель), блик остаётся ярким.
         float hl = pow(max(dot(n, half_dir), 0.0), 90.0);
         c = mix(base, vec3(1.0), 0.5) * (ambient * 0.45 + key * 0.18) + env * (0.18 + 0.5 * fres) + hl;
         alpha = clamp(mix(0.22, 0.85, fres) + hl, 0.0, 1.0);
+    } else if (mat == 10) {
+        // Цветное тонированное стекло: насыщенный оттенок выбранного цвета и стеклянный блеск.
+        float hl = pow(max(dot(n, half_dir), 0.0), 110.0) * 0.95;
+        c = base * (0.48 + ambient * 0.42 + key * 0.30 + fill * 0.12)
+            + env * mix(base, vec3(1.0), 0.30) * (0.20 + 0.55 * fres)
+            + hl;
+        alpha = clamp(mix(0.54, 0.92, fres) + hl * 0.45, 0.0, 1.0);
+    } else if (mat == 11) {
+        // Полированный зеркальный металл: гладкая поверхность, чистые отражения и резкий блик.
+        float hl = pow(max(dot(n, half_dir), 0.0), 180.0);
+        c = env * mix(base, vec3(1.0), 0.20) * 1.08 + base * (ambient * 0.14 + key * 0.08) + hl * 1.15;
+    } else if (mat == 12) {
+        // Ткань: мягкий бархатистый ореол по краям и матовое рассеяние переплетения нитей.
+        float wrap = max((dot(n, key_dir) + 0.40) / 1.40, 0.0);
+        float sheen = pow(1.0 - max(n.z, 0.0), 2.4) * 0.26;
+        c = albedo * (ambient * 1.02 + wrap * 0.45 + fill * 0.20) + sheen * mix(albedo, vec3(1.0), 0.35);
+    } else if (mat == 13) {
+        // Мех: мягкий пушистый контур и объёмный ворс без глянцевого блика.
+        float wrap = max((dot(n, key_dir) + 0.55) / 1.55, 0.0);
+        float fuzz = pow(1.0 - max(n.z, 0.0), 1.8) * 0.40;
+        c = albedo * (ambient * 0.96 + wrap * 0.46 + fill * 0.24) + fuzz * mix(albedo, vec3(1.0), 0.25);
+    } else if (mat == 14) {
+        // Шагрень: глубокая пупырчатая фактура с искристым полуматовым бликом.
+        float hl = pow(max(dot(n, half_dir), 0.0), 34.0) * 0.36;
+        c = albedo * (ambient * 0.90 + key * 0.52 + fill * 0.22) + env * (0.04 + 0.14 * fres) + hl;
     } else if (mat == 3) {
-        // Камень: матовый, с крапом по положению в пространстве (при вращении не «плывёт»).
-        float grain = 0.76 + 0.26 * hash3(floor(v_pos * 1.6)) + 0.22 * hash3(floor(v_pos * 7.0));
-        c = base * grain * (ambient + key * 0.45 + fill * 0.2);
+        // Камень: матовый гранит/мрамор с рельефной текстурой.
+        c = albedo * (ambient + key * 0.48 + fill * 0.22);
+    } else if (mat == 4) {
+        // Дерево: годовые кольца, волокна и мягкий полуматовый лак.
+        float hl = pow(max(dot(n, half_dir), 0.0), 26.0) * 0.12;
+        c = albedo * (ambient + key * 0.50 + fill * 0.22) + hl;
+    } else if (mat == 5) {
+        // Бумага: полностью матовая (без блика), мягкое рассеянное освещение.
+        float wrap = max((dot(n, key_dir) + 0.35) / 1.35, 0.0);
+        c = albedo * (ambient * 1.06 + wrap * 0.42 + fill * 0.22);
+    } else if (mat == 6) {
+        // Картон: матовая волокнистая текстура с рельефом гофра.
+        c = albedo * (ambient + key * 0.48 + fill * 0.22);
+    } else if (mat == 7) {
+        // Фарфор: плотная цветная масса под глянцевой стеклянной глазурью.
+        float hl = pow(max(dot(n, half_dir), 0.0), 115.0) * 0.82;
+        c = albedo * (ambient * 0.98 + key * 0.54 + fill * 0.26) + env * (0.06 + 0.24 * fres) + hl;
+    } else if (mat == 8) {
+        // Резина: глубокий матовый материал с шагренью без резких бликов.
+        float broad = pow(max(dot(n, half_dir), 0.0), 10.0) * 0.07;
+        c = albedo * (ambient * 0.85 + key * 0.48 + fill * 0.18) + broad + rim * 0.35 * albedo;
+    } else if (mat == 9) {
+        // Кожа: мягкий сатиновый блеск и ячеистая фактура.
+        float satin = pow(max(dot(n, half_dir), 0.0), 22.0) * 0.18;
+        c = albedo * (ambient * 0.92 + key * 0.50 + fill * 0.22) + satin + rim * 0.4 * vec3(0.9, 0.82, 0.72);
+    }
+    if (glow > 0.001) {
+        // Светящийся цвет: собственное излучение + лёгкое высветление ядра при высокой силе свечения.
+        vec3 emit_col = max(albedo, max(base * 0.70, vec3(0.08) * tex_rgb));
+        float core = pow(max(n.z, 0.0), 0.7);
+        vec3 hot = mix(emit_col, vec3(1.0), clamp((glow - 0.6) * 0.22 * core, 0.0, 0.6));
+        c += hot * (glow * 1.15) + emit_col * fres * (glow * 0.45);
+        if (glass) {
+            alpha = clamp(alpha + glow * 0.30, 0.0, 1.0);
+        }
     }
     int fid = int(v_face + 0.5);
     float flag = texelFetch(u_face_flags, ivec2(fid & 255, fid >> 8), 0).r;
-    if (flag > 0.75) {
+    if (flag > 0.87) {
         c = mix(c, vec3(0.20, 0.62, 1.0), 0.50);
-    } else if (flag > 0.25) {
+    } else if (flag > 0.62) {
+        c = mix(c, vec3(1.0, 0.36, 0.24), 0.52);
+    } else if (flag > 0.37) {
         c = mix(c, vec3(1.0, 0.72, 0.25), 0.35);
+    } else if (flag > 0.12) {
+        c = mix(c, vec3(0.20, 0.85, 0.62), 0.48);
     }
     o_color = vec4(c, u_pass < -0.5 ? u_alpha : alpha);
 }
@@ -212,6 +333,7 @@ struct MeshUniforms {
     view_proj: Option<glow::UniformLocation>,
     normal_mat: Option<glow::UniformLocation>,
     face_flags: Option<glow::UniformLocation>,
+    mat_tex: Option<glow::UniformLocation>,
     alpha: Option<glow::UniformLocation>,
     pass: Option<glow::UniformLocation>,
 }
@@ -251,9 +373,12 @@ pub struct Renderer {
     color_vbo: glow::Buffer,
     /// 2D-текстура флагов граней (256 × N): 0 — обычная, 128 — наведение, 255 — выделена.
     face_flags_tex: glow::Texture,
+    /// Массив бесшовных текстур материалов (RGBA: цвет + карта высот для рельефа).
+    mat_tex: glow::Texture,
     face_count: usize,
     cached_hover_face: Option<usize>,
     cached_selected_faces: Vec<usize>,
+    cached_feature_faces: (Vec<usize>, bool),
 
     edge_vao: glow::VertexArray,
     edge_vbo: glow::Buffer,
@@ -329,6 +454,7 @@ impl Renderer {
                 view_proj: gl.get_uniform_location(mesh_program, "u_view_proj"),
                 normal_mat: gl.get_uniform_location(mesh_program, "u_normal_mat"),
                 face_flags: gl.get_uniform_location(mesh_program, "u_face_flags"),
+                mat_tex: gl.get_uniform_location(mesh_program, "u_mat_tex"),
                 alpha: gl.get_uniform_location(mesh_program, "u_alpha"),
                 pass: gl.get_uniform_location(mesh_program, "u_pass"),
             };
@@ -393,6 +519,33 @@ impl Renderer {
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
 
+            let mat_tex = gl.create_texture()?;
+            let atlas = crate::textures::build_material_atlas();
+            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(mat_tex));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_image_3d(
+                glow::TEXTURE_2D_ARRAY,
+                0,
+                glow::RGBA8 as i32,
+                crate::textures::TEX_SIZE as i32,
+                crate::textures::TEX_SIZE as i32,
+                crate::textures::MAT_LAYERS as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&atlas)),
+            );
+            gl.generate_mipmap(glow::TEXTURE_2D_ARRAY);
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D_ARRAY,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR_MIPMAP_LINEAR as i32,
+            );
+            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D_ARRAY, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+            gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
+
             let edge_vao = gl.create_vertex_array()?;
             let edge_vbo = gl.create_buffer()?;
             gl.bind_vertex_array(Some(edge_vao));
@@ -429,9 +582,11 @@ impl Renderer {
                 mesh_ibo,
                 color_vbo,
                 face_flags_tex,
+                mat_tex,
                 face_count: 0,
                 cached_hover_face: None,
                 cached_selected_faces: Vec::new(),
+                cached_feature_faces: (Vec::new(), false),
                 edge_vao,
                 edge_vbo,
                 hl_edge_vao,
@@ -478,20 +633,39 @@ impl Renderer {
         self.cached_selected_edges.clear();
     }
 
-    /// Обновляет на видеокарте подсветку граней (наведение и множественное выделение), только если она изменилась.
-    pub fn sync_face_highlights(&mut self, gl: &glow::Context, hover: Option<usize>, selected: &[usize]) {
+    /// Обновляет на видеокарте подсветку граней (боковые поверхности бобышки/выреза, наведение и выделение).
+    pub fn sync_face_highlights(
+        &mut self,
+        gl: &glow::Context,
+        hover: Option<usize>,
+        selected: &[usize],
+        feature_faces: (&[usize], bool),
+    ) {
         if self.face_count == 0 {
             return;
         }
-        if self.cached_hover_face == hover && self.cached_selected_faces == selected {
+        if self.cached_hover_face == hover
+            && self.cached_selected_faces == selected
+            && self.cached_feature_faces.0 == feature_faces.0
+            && (feature_faces.0.is_empty() || self.cached_feature_faces.1 == feature_faces.1)
+        {
             return;
         }
         self.cached_hover_face = hover;
         self.cached_selected_faces.clear();
         self.cached_selected_faces.extend_from_slice(selected);
+        self.cached_feature_faces.0.clear();
+        self.cached_feature_faces.0.extend_from_slice(feature_faces.0);
+        self.cached_feature_faces.1 = feature_faces.1;
 
         let rows = (self.face_count + 255) / 256;
         let mut flags = vec![0u8; rows * 256];
+        let feature_tag = if feature_faces.1 { 192 } else { 64 };
+        for &f in feature_faces.0 {
+            if f < self.face_count {
+                flags[f] = feature_tag;
+            }
+        }
         if let Some(h) = hover {
             if h < self.face_count {
                 flags[h] = 128;
@@ -618,9 +792,12 @@ impl Renderer {
         }
     }
 
-    /// Цвета вершин: по четыре числа на вершину (r, g, b, номер материала), в том же порядке, что и в сетке.
+    /// Цвета вершин: по четыре числа на вершину (r, g, b, упакованный материал и свечение), в том же порядке, что и в сетке.
     pub fn upload_colors(&mut self, gl: &glow::Context, colors: &[f32]) {
-        self.has_glass = colors.chunks_exact(4).any(|c| c[3] > 1.5 && c[3] < 2.5);
+        self.has_glass = colors.chunks_exact(4).any(|c| {
+            let m = (c[3].round() as i32) % 100;
+            m == 2 || m == 10
+        });
         unsafe {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.color_vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, as_bytes(colors), glow::DYNAMIC_DRAW);
@@ -650,6 +827,9 @@ impl Renderer {
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.face_flags_tex));
             gl.uniform_1_i32(self.mesh_u.face_flags.as_ref(), 1);
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(self.mat_tex));
+            gl.uniform_1_i32(self.mesh_u.mat_tex.as_ref(), 2);
             let xray = p.mode == RenderMode::XRay;
             gl.uniform_1_f32(self.mesh_u.alpha.as_ref(), if xray { 0.28 } else { 1.0 });
             gl.uniform_1_f32(self.mesh_u.pass.as_ref(), if xray { -1.0 } else { 0.0 });
@@ -684,8 +864,11 @@ impl Renderer {
                 gl.depth_mask(true);
             }
             gl.disable(glow::POLYGON_OFFSET_FILL);
+            gl.active_texture(glow::TEXTURE2);
+            gl.bind_texture(glow::TEXTURE_2D_ARRAY, None);
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.active_texture(glow::TEXTURE0);
 
             // Картинки-подложки: после тела, с проверкой глубины (ближняя часть детали закрывает рисунок).
             if !self.images.is_empty() {

@@ -37,7 +37,7 @@ enum CadRequest {
         part: Part,
         stop_before: Option<u64>,
         path: String,
-        step: bool,
+        format: crate::export::ExportFormat,
         reply: mpsc::Sender<Result<(), String>>,
     },
 }
@@ -70,7 +70,11 @@ fn collect_update(
             }
             FeatureKind::Boss { .. }
             | FeatureKind::Revolve { .. }
+            | FeatureKind::Helix { .. }
+            | FeatureKind::Sweep { .. }
             | FeatureKind::Cut { .. }
+            | FeatureKind::Boolean { .. }
+            | FeatureKind::ImportBody { .. }
             | FeatureKind::Plane(_) => {}
         }
     }
@@ -117,8 +121,8 @@ impl CadWorker {
                             let mesh = engine.mesh(&part, stop_before);
                             let _ = reply.send(collect_update(gen_id, &part, mesh, has_body, None));
                         }
-                        CadRequest::Export { mut part, stop_before, path, step, reply } => {
-                            let res = engine.export(&mut part, stop_before, &path, step);
+                        CadRequest::Export { mut part, stop_before, path, format, reply } => {
+                            let res = engine.export(&mut part, stop_before, &path, format);
                             let _ = reply.send(res);
                         }
                         CadRequest::Rebuild { .. } => {}
@@ -133,7 +137,7 @@ impl CadWorker {
                         let batch_start = Instant::now();
                         let (mut shape, mut pending) = engine.rebuild_step(&mut part, stop_before, 1);
                         while pending.is_some()
-                            && batch_start.elapsed() < Duration::from_millis(120)
+                            && batch_start.elapsed() < Duration::from_millis(250)
                             && worker_gen.load(Ordering::SeqCst) == gen_id
                         {
                             let step = engine.rebuild_step(&mut part, stop_before, 1);
@@ -143,12 +147,16 @@ impl CadWorker {
                         if worker_gen.load(Ordering::SeqCst) != gen_id {
                             break;
                         }
-                        let mesh = engine.mesh(&part, stop_before);
                         let pending_info = pending.map(|i| {
                             let name = part.features.get(i).map_or_else(String::new, |f| f.name.clone());
                             (i, name)
                         });
                         let done = pending_info.is_none();
+                        let mesh = if done {
+                            engine.mesh(&part, stop_before)
+                        } else {
+                            engine.preview_mesh(&part, stop_before)
+                        };
                         let upd = collect_update(gen_id, &part, mesh, shape.is_some(), pending_info);
                         if upd_tx.send(upd).is_err() {
                             return;
@@ -177,10 +185,16 @@ impl CadWorker {
         reply_rx.recv().ok()
     }
 
-    pub fn export(&self, part: Part, stop_before: Option<u64>, path: String, step: bool) -> Result<(), String> {
+    pub fn export(
+        &self,
+        part: Part,
+        stop_before: Option<u64>,
+        path: String,
+        format: crate::export::ExportFormat,
+    ) -> Result<(), String> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
-            .send(CadRequest::Export { part, stop_before, path, step, reply: reply_tx })
+            .send(CadRequest::Export { part, stop_before, path, format, reply: reply_tx })
             .map_err(|_| "рабочий поток ядра остановлен".to_string())?;
         reply_rx.recv().map_err(|_| "рабочий поток ядра не ответил".to_string())?
     }

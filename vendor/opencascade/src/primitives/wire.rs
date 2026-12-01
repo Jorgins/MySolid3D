@@ -210,6 +210,20 @@ impl Wire {
         Shell::from_shell(result_shell)
     }
 
+    /// Sweep closed profile wire along a path with PipeShell (optionally Frenet frame) and close as solid.
+    pub fn sweep_along_pipe(&self, path: &Wire, frenet: bool) -> Result<Shape, String> {
+        let mut make_pipe_shell = ffi::b_rep_offset_api::BRepOffsetAPI_MakePipeShell_new(&path.inner);
+        make_pipe_shell.pin_mut().SetMode(frenet);
+        let profile_shape = ffi::topo_ds::cast_wire_to_shape(&self.inner);
+        make_pipe_shell.pin_mut().Add(profile_shape, false, true);
+        make_pipe_shell.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
+        if !make_pipe_shell.pin_mut().MakeSolid() {
+            return Err("не удалось замкнуть твёрдое тело вдоль спирали".into());
+        }
+        let pipe_shape = make_pipe_shell.pin_mut().Shape();
+        Ok(Shape::from_shape(pipe_shape))
+    }
+
     /// Sweep the wire along a path, modulated by a function, to produce a shell
     #[must_use]
     pub fn sweep_along_with_radius_values(

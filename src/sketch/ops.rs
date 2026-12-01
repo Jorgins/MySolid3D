@@ -210,6 +210,8 @@ pub struct SnapTargets {
     pub points: Vec<DVec2>,
     /// Характерные точки других закрытых эскизов: (координата в 2D, тип, живая ссылка `DimRef::Ext`).
     pub ext_points: Vec<(DVec2, SnapKind, super::constraints::DimRef)>,
+    /// Прямые отрезки других закрытых эскизов: (начало, конец, живая ссылка `DimRef::Ext`).
+    pub ext_lines: Vec<(DVec2, DVec2, super::constraints::DimRef)>,
     pub lines: Vec<Vec<DVec2>>,
     /// Окружности других закрытых эскизов в плоскости текущего эскиза: (центр, радиус).
     pub circles: Vec<(DVec2, f64)>,

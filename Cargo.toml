@@ -3,6 +3,10 @@ name = "mysolid3d"
 version = "0.2.0"
 edition = "2021"
 
+[workspace]
+members = [".", "thumb_shell"]
+default-members = [".", "thumb_shell"]
+
 [build-dependencies]
 winresource = "0.1"
 
