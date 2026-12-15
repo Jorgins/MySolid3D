@@ -1548,6 +1548,7 @@ name = "mysolid3d"
 version = "0.2.0"
 dependencies = [
  "eframe",
+ "flate2",
  "glam",
  "image",
  "opencascade",

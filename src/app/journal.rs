@@ -19,7 +19,12 @@ fn start_summary(start: ExtrudeStart) -> String {
         ExtrudeStart::SketchPlane => String::new(),
         ExtrudeStart::Offset(d) => format!(", отступ {} мм", fmt_mm(d)),
         ExtrudeStart::Vertex(Some(p)) => {
-            format!(", от вершины ({}; {}; {})", fmt_mm(p.x), fmt_mm(p.y), fmt_mm(p.z))
+            format!(
+                ", от вершины ({}; {}; {})",
+                fmt_mm(p.x),
+                fmt_mm(p.y),
+                fmt_mm(p.z)
+            )
         }
         ExtrudeStart::Vertex(None) => ", от вершины (не выбрана)".into(),
     }
@@ -84,13 +89,18 @@ fn now() -> (String, String) {
         // SAFETY: GetLocalTime только заполняет переданную структуру.
         unsafe { GetLocalTime(&mut t) };
         (
-            format!("{:04}-{:02}-{:02}_{:02}-{:02}-{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second),
+            format!(
+                "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+                t.year, t.month, t.day, t.hour, t.minute, t.second
+            ),
             format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second),
         )
     }
     #[cfg(not(windows))]
     {
-        let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
         let (h, m, sec) = (s / 3600 % 24, s / 60 % 60, s % 60);
         (format!("{s}"), format!("{h:02}:{m:02}:{sec:02} UTC"))
     }
@@ -135,7 +145,12 @@ impl Journal {
             std::fs::create_dir_all(&dir).ok()?;
             // Старые сеансы удаляем: имена папок — дата и время, поэтому сортировка по имени = по времени.
             let mut old: Vec<PathBuf> = std::fs::read_dir(&root)
-                .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && *p != dir).collect())
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir() && *p != dir)
+                        .collect()
+                })
                 .unwrap_or_default();
             old.sort();
             let extra = (old.len() + 1).saturating_sub(KEPT_SESSIONS);
@@ -155,9 +170,14 @@ impl Journal {
     }
 
     fn append(&mut self, text: &str) {
-        let Some(dir) = self.session_dir() else { return };
+        let Some(dir) = self.session_dir() else {
+            return;
+        };
         use std::io::Write;
-        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(dir.join("journal.md")) {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("journal.md"))
+        {
             let _ = f.write_all(text.as_bytes());
         }
     }
@@ -166,14 +186,25 @@ impl Journal {
 // ---------- описание правок ----------
 
 fn feature_name(part: &Part, id: u64) -> String {
-    part.feature(id).map_or_else(|| format!("#{id}"), |f| f.name.clone())
+    part.feature(id)
+        .map_or_else(|| format!("#{id}"), |f| f.name.clone())
 }
 
 fn summary(part: &Part, f: &Feature) -> String {
     match &f.kind {
         FeatureKind::Plane(_) => "вспомогательная плоскость".into(),
-        FeatureKind::Sketch(s) => format!("эскиз: фигур {}, размеров {}", s.shapes.len(), s.dims.len()),
-        FeatureKind::Boss { sketch, depth, flip, both, depth2, start, .. } => {
+        FeatureKind::Sketch(s) => {
+            format!("эскиз: фигур {}, размеров {}", s.shapes.len(), s.dims.len())
+        }
+        FeatureKind::Boss {
+            sketch,
+            depth,
+            flip,
+            both,
+            depth2,
+            start,
+            ..
+        } => {
             let st = start_summary(*start);
             if *both {
                 format!(
@@ -181,62 +212,138 @@ fn summary(part: &Part, f: &Feature) -> String {
                     feature_name(part, *sketch),
                     fmt_mm(*depth),
                     fmt_mm(*depth2),
-                    if *flip { ", направление развёрнуто" } else { "" }
+                    if *flip {
+                        ", направление развёрнуто"
+                    } else {
+                        ""
+                    }
                 )
             } else {
                 format!(
                     "бобышка из «{}», глубина {} мм{}{st}",
                     feature_name(part, *sketch),
                     fmt_mm(*depth),
-                    if *flip { ", в обратную сторону" } else { "" }
+                    if *flip {
+                        ", в обратную сторону"
+                    } else {
+                        ""
+                    }
                 )
             }
         }
-        FeatureKind::Revolve { sketch, angle, flip, .. } => format!(
+        FeatureKind::Revolve {
+            sketch,
+            angle,
+            flip,
+            ..
+        } => format!(
             "бобышка вращением из «{}», угол {}°{}",
             feature_name(part, *sketch),
             fmt_mm(*angle),
-            if *flip { ", в обратную сторону" } else { "" }
+            if *flip {
+                ", в обратную сторону"
+            } else {
+                ""
+            }
         ),
-        FeatureKind::Helix { sketch, pitch, turns, cut, .. } => format!(
+        FeatureKind::Helix {
+            sketch,
+            pitch,
+            turns,
+            cut,
+            ..
+        } => format!(
             "{} из «{}», шаг {} мм, витков {}",
-            if *cut { "спиральный вырез" } else { "спираль" },
+            if *cut {
+                "спиральный вырез"
+            } else {
+                "спираль"
+            },
             feature_name(part, *sketch),
             fmt_mm(*pitch),
             fmt_mm(*turns)
         ),
-        FeatureKind::Sweep { sketch, path_sketch, cut, .. } => format!(
+        FeatureKind::Sweep {
+            sketch,
+            path_sketch,
+            cut,
+            ..
+        } => format!(
             "{} из «{}» по траектории «{}»",
-            if *cut { "вырез по траектории" } else { "протяжка по траектории" },
+            if *cut {
+                "вырез по траектории"
+            } else {
+                "протяжка по траектории"
+            },
             feature_name(part, *sketch),
             feature_name(part, *path_sketch)
         ),
-        FeatureKind::Cut { sketch, depth, through_all, flip, both, through_all2, depth2, start } => {
+        FeatureKind::Cut {
+            sketch,
+            depth,
+            through_all,
+            flip,
+            both,
+            through_all2,
+            depth2,
+            start,
+        } => {
             let st = start_summary(*start);
-            let side1 = if *through_all { "насквозь".to_string() } else { format!("{} мм", fmt_mm(*depth)) };
+            let side1 = if *through_all {
+                "насквозь".to_string()
+            } else {
+                format!("{} мм", fmt_mm(*depth))
+            };
             if *both {
-                let side2 = if *through_all2 { "насквозь".to_string() } else { format!("{} мм", fmt_mm(*depth2)) };
+                let side2 = if *through_all2 {
+                    "насквозь".to_string()
+                } else {
+                    format!("{} мм", fmt_mm(*depth2))
+                };
                 format!(
                     "вырез из «{}», в обе стороны: {} и {}{}{st}",
                     feature_name(part, *sketch),
                     side1,
                     side2,
-                    if *flip { ", направление развёрнуто" } else { "" }
+                    if *flip {
+                        ", направление развёрнуто"
+                    } else {
+                        ""
+                    }
                 )
             } else {
                 format!(
                     "вырез из «{}», {}{}{st}",
                     feature_name(part, *sketch),
-                    if *through_all { "насквозь".to_string() } else { format!("глубина {side1}") },
-                    if *flip { ", в обратную сторону" } else { "" }
+                    if *through_all {
+                        "насквозь".to_string()
+                    } else {
+                        format!("глубина {side1}")
+                    },
+                    if *flip {
+                        ", в обратную сторону"
+                    } else {
+                        ""
+                    }
                 )
             }
         }
-        FeatureKind::Fillet { edges, radius } => format!("скругление R{} мм, рёбер {}", fmt_mm(*radius), edges.len()),
-        FeatureKind::Chamfer { edges, distance } => format!("фаска {} мм, рёбер {}", fmt_mm(*distance), edges.len()),
-        FeatureKind::Boolean { op, target, tool, .. } => {
+        FeatureKind::Fillet { edges, radius } => {
+            format!("скругление R{} мм, рёбер {}", fmt_mm(*radius), edges.len())
+        }
+        FeatureKind::Chamfer { edges, distance } => {
+            format!("фаска {} мм, рёбер {}", fmt_mm(*distance), edges.len())
+        }
+        FeatureKind::Boolean {
+            op, target, tool, ..
+        } => {
             let a = target.map_or_else(|| "Основное тело".to_string(), |id| feature_name(part, id));
-            format!("булева операция «{}» ({} и «{}»)", op.label(), a, feature_name(part, *tool))
+            format!(
+                "булева операция «{}» ({} и «{}»)",
+                op.label(),
+                a,
+                feature_name(part, *tool)
+            )
         }
         FeatureKind::ImportBody { offset, .. } => format!(
             "импортированное тело ({}, {}, {}) мм",
@@ -264,7 +371,12 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
             if a.shapes.len() != b.shapes.len() {
                 out.push(format!("фигур {} → {}", a.shapes.len(), b.shapes.len()));
             } else {
-                let moved = a.shapes.iter().zip(&b.shapes).filter(|(x, y)| x != y).count();
+                let moved = a
+                    .shapes
+                    .iter()
+                    .zip(&b.shapes)
+                    .filter(|(x, y)| x != y)
+                    .count();
                 if moved > 0 {
                     out.push(format!("изменена геометрия фигур: {moved}"));
                 }
@@ -278,7 +390,9 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
             match (&a.image, &b.image) {
                 (None, Some(i)) => out.push(format!("добавлена картинка-подложка {}", i.path)),
                 (Some(_), None) => out.push("убрана картинка-подложка".into()),
-                (Some(x), Some(y)) if x != y => out.push("сдвинута или изменена картинка-подложка".into()),
+                (Some(x), Some(y)) if x != y => {
+                    out.push("сдвинута или изменена картинка-подложка".into())
+                }
                 _ => {}
             }
             if json(&a.region_sel) != json(&b.region_sel) {
@@ -289,21 +403,58 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
             }
         }
         (
-            FeatureKind::Boss { depth: d1, flip: f1, both: b1, depth2: db1, sketch: s1, separate: p1, start: st1 },
-            FeatureKind::Boss { depth: d2, flip: f2, both: b2, depth2: db2, sketch: s2, separate: p2, start: st2 },
+            FeatureKind::Boss {
+                depth: d1,
+                flip: f1,
+                both: b1,
+                depth2: db1,
+                sketch: s1,
+                separate: p1,
+                start: st1,
+            },
+            FeatureKind::Boss {
+                depth: d2,
+                flip: f2,
+                both: b2,
+                depth2: db2,
+                sketch: s2,
+                separate: p2,
+                start: st2,
+            },
         ) => {
             was(*d1, *d2, "глубина", &mut out);
             if b1 != b2 {
-                out.push(if *b2 { "в обе стороны" } else { "в одну сторону" }.into());
+                out.push(
+                    if *b2 {
+                        "в обе стороны"
+                    } else {
+                        "в одну сторону"
+                    }
+                    .into(),
+                );
             }
             if *b2 || *b1 {
                 was(*db1, *db2, "в другую сторону", &mut out);
             }
             if f1 != f2 {
-                out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
+                out.push(
+                    if *f2 {
+                        "направление: обратное"
+                    } else {
+                        "направление: прямое"
+                    }
+                    .into(),
+                );
             }
             if p1 != p2 {
-                out.push(if *p2 { "как отдельное тело" } else { "в основное тело" }.into());
+                out.push(
+                    if *p2 {
+                        "как отдельное тело"
+                    } else {
+                        "в основное тело"
+                    }
+                    .into(),
+                );
             }
             if st1 != st2 {
                 out.push(format!("плоскость старта: {}", st2.label()));
@@ -313,8 +464,20 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
             }
         }
         (
-            FeatureKind::Revolve { angle: a1, axis: x1, flip: f1, sketch: s1, separate: p1 },
-            FeatureKind::Revolve { angle: a2, axis: x2, flip: f2, sketch: s2, separate: p2 },
+            FeatureKind::Revolve {
+                angle: a1,
+                axis: x1,
+                flip: f1,
+                sketch: s1,
+                separate: p1,
+            },
+            FeatureKind::Revolve {
+                angle: a2,
+                axis: x2,
+                flip: f2,
+                sketch: s2,
+                separate: p2,
+            },
         ) => {
             if a1 != a2 {
                 out.push(format!("угол {} → {}°", fmt_mm(*a1), fmt_mm(*a2)));
@@ -323,10 +486,24 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
                 out.push("другая ось вращения".into());
             }
             if f1 != f2 {
-                out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
+                out.push(
+                    if *f2 {
+                        "направление: обратное"
+                    } else {
+                        "направление: прямое"
+                    }
+                    .into(),
+                );
             }
             if p1 != p2 {
-                out.push(if *p2 { "как отдельное тело" } else { "в основное тело" }.into());
+                out.push(
+                    if *p2 {
+                        "как отдельное тело"
+                    } else {
+                        "в основное тело"
+                    }
+                    .into(),
+                );
             }
             if s1 != s2 {
                 out.push("другой эскиз".into());
@@ -356,19 +533,47 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
         ) => {
             was(*d1, *d2, "глубина", &mut out);
             if t1 != t2 {
-                out.push(if *t2 { "насквозь" } else { "на глубину" }.into());
+                out.push(
+                    if *t2 {
+                        "насквозь"
+                    } else {
+                        "на глубину"
+                    }
+                    .into(),
+                );
             }
             if b1 != b2 {
-                out.push(if *b2 { "в обе стороны" } else { "в одну сторону" }.into());
+                out.push(
+                    if *b2 {
+                        "в обе стороны"
+                    } else {
+                        "в одну сторону"
+                    }
+                    .into(),
+                );
             }
             if *b2 || *b1 {
                 was(*db1, *db2, "в другую сторону", &mut out);
                 if tt1 != tt2 {
-                    out.push(if *tt2 { "сторона 2: насквозь" } else { "сторона 2: на глубину" }.into());
+                    out.push(
+                        if *tt2 {
+                            "сторона 2: насквозь"
+                        } else {
+                            "сторона 2: на глубину"
+                        }
+                        .into(),
+                    );
                 }
             }
             if f1 != f2 {
-                out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
+                out.push(
+                    if *f2 {
+                        "направление: обратное"
+                    } else {
+                        "направление: прямое"
+                    }
+                    .into(),
+                );
             }
             if st1 != st2 {
                 out.push(format!("плоскость старта: {}", st2.label()));
@@ -415,16 +620,44 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
                 out.push("изменён режим спирали".into());
             }
             if f1 != f2 {
-                out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
+                out.push(
+                    if *f2 {
+                        "направление: обратное"
+                    } else {
+                        "направление: прямое"
+                    }
+                    .into(),
+                );
             }
             if lh1 != lh2 {
-                out.push(if *lh2 { "левая спираль" } else { "правая спираль" }.into());
+                out.push(
+                    if *lh2 {
+                        "левая спираль"
+                    } else {
+                        "правая спираль"
+                    }
+                    .into(),
+                );
             }
             if c1 != c2 {
-                out.push(if *c2 { "режим выреза" } else { "режим добавления" }.into());
+                out.push(
+                    if *c2 {
+                        "режим выреза"
+                    } else {
+                        "режим добавления"
+                    }
+                    .into(),
+                );
             }
             if sp1 != sp2 {
-                out.push(if *sp2 { "как отдельное тело" } else { "в основное тело" }.into());
+                out.push(
+                    if *sp2 {
+                        "как отдельное тело"
+                    } else {
+                        "в основное тело"
+                    }
+                    .into(),
+                );
             }
         }
         (
@@ -452,17 +685,56 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
                 out.push("другая траектория".into());
             }
             if fr1 != fr2 {
-                out.push(if *fr2 { "режим Френе" } else { "без скручивания" }.into());
+                out.push(
+                    if *fr2 {
+                        "режим Френе"
+                    } else {
+                        "без скручивания"
+                    }
+                    .into(),
+                );
             }
             if c1 != c2 {
-                out.push(if *c2 { "режим выреза" } else { "режим добавления" }.into());
+                out.push(
+                    if *c2 {
+                        "режим выреза"
+                    } else {
+                        "режим добавления"
+                    }
+                    .into(),
+                );
             }
             if sp1 != sp2 {
-                out.push(if *sp2 { "как отдельное тело" } else { "в основное тело" }.into());
+                out.push(
+                    if *sp2 {
+                        "как отдельное тело"
+                    } else {
+                        "в основное тело"
+                    }
+                    .into(),
+                );
             }
         }
-        (FeatureKind::Fillet { edges: e1, radius: r1 }, FeatureKind::Fillet { edges: e2, radius: r2 })
-        | (FeatureKind::Chamfer { edges: e1, distance: r1 }, FeatureKind::Chamfer { edges: e2, distance: r2 }) => {
+        (
+            FeatureKind::Fillet {
+                edges: e1,
+                radius: r1,
+            },
+            FeatureKind::Fillet {
+                edges: e2,
+                radius: r2,
+            },
+        )
+        | (
+            FeatureKind::Chamfer {
+                edges: e1,
+                distance: r1,
+            },
+            FeatureKind::Chamfer {
+                edges: e2,
+                distance: r2,
+            },
+        ) => {
             was(*r1, *r2, "размер", &mut out);
             if e1.len() != e2.len() {
                 out.push(format!("рёбер {} → {}", e1.len(), e2.len()));
@@ -491,7 +763,12 @@ fn describe_changes(before: &Part, after: &Part) -> Vec<String> {
                 }
                 let changes = feature_changes(old, f);
                 if !changes.is_empty() {
-                    out.push(format!("Изменён «{}»: {} (теперь {})", f.name, changes.join(", "), summary(after, f)));
+                    out.push(format!(
+                        "Изменён «{}»: {} (теперь {})",
+                        f.name,
+                        changes.join(", "),
+                        summary(after, f)
+                    ));
                 }
             }
         }
@@ -502,7 +779,11 @@ fn describe_changes(before: &Part, after: &Part) -> Vec<String> {
         }
     }
     let order = |p: &Part, other: &Part| -> Vec<u64> {
-        p.features.iter().map(|f| f.id).filter(|id| other.feature(*id).is_some()).collect()
+        p.features
+            .iter()
+            .map(|f| f.id)
+            .filter(|id| other.feature(*id).is_some())
+            .collect()
     };
     if order(before, after) != order(after, before) {
         out.push("Изменён порядок элементов в дереве".into());
@@ -612,7 +893,11 @@ impl App {
     pub(super) fn journal_change(&mut self, before: &Part) {
         if self.journal.enabled {
             let lines = describe_changes(before, &self.part);
-            let title = if self.journal.api_recent { "Правка (через API)" } else { "Правка" };
+            let title = if self.journal.api_recent {
+                "Правка (через API)"
+            } else {
+                "Правка"
+            };
             self.journal_log(title, &lines, true);
         }
         self.journal.api_recent = false;
@@ -625,7 +910,9 @@ impl App {
         }
         if !self.dirty && !self.building {
             if let Some((title, before)) = self.journal.pending.take() {
-                let lines = before.map(|b| describe_changes(&b, &self.part)).unwrap_or_default();
+                let lines = before
+                    .map(|b| describe_changes(&b, &self.part))
+                    .unwrap_or_default();
                 self.journal_log(&title, &lines, true);
             }
         }
@@ -640,18 +927,22 @@ impl App {
             ctx.request_screenshot(move |image| {
                 std::thread::spawn(move || {
                     let [w, h] = image.size;
-                    let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, image.as_raw().to_vec()) else {
+                    let Some(img) =
+                        image::RgbaImage::from_raw(w as u32, h as u32, image.as_raw().to_vec())
+                    else {
                         return;
                     };
                     let mut rgb = image::DynamicImage::ImageRgba8(img).into_rgb8();
                     if rgb.width() > SHOT_WIDTH {
-                        let height = (rgb.height() as f64 * SHOT_WIDTH as f64 / rgb.width() as f64).round() as u32;
+                        let height = (rgb.height() as f64 * SHOT_WIDTH as f64 / rgb.width() as f64)
+                            .round() as u32;
                         let filter = image::imageops::FilterType::Triangle;
                         rgb = image::imageops::resize(&rgb, SHOT_WIDTH, height.max(1), filter);
                     }
                     if let Ok(file) = std::fs::File::create(path) {
                         let mut out = std::io::BufWriter::new(file);
-                        let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&rgb);
+                        let _ = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85)
+                            .encode_image(&rgb);
                     }
                 });
             });
@@ -663,13 +954,17 @@ impl App {
         self.journal.api_recent = true;
         if self.journal.enabled {
             // Разбор и обратная запись: русские буквы вместо escape-кодов, без лишних пробелов.
-            let body =
-                serde_json::from_str::<serde_json::Value>(body).map_or_else(|_| body.to_string(), |v| v.to_string());
+            let body = serde_json::from_str::<serde_json::Value>(body)
+                .map_or_else(|_| body.to_string(), |v| v.to_string());
             let mut text: String = body.chars().take(400).collect();
             if text.len() < body.len() {
                 text += " …";
             }
-            self.journal_log("Команда API", &[format!("`{}`", text.replace('`', "'"))], false);
+            self.journal_log(
+                "Команда API",
+                &[format!("`{}`", text.replace('`', "'"))],
+                false,
+            );
         }
     }
 
@@ -686,7 +981,9 @@ impl App {
             .default_size([460.0, 420.0])
             .show(ctx, |ui| {
                 ui.checkbox(&mut enabled, "Записывать действия")
-                    .on_hover_text("Правки детали, сообщения, ошибки, снимки окна и деталь на каждом шаге");
+                    .on_hover_text(
+                        "Правки детали, сообщения, ошибки, снимки окна и деталь на каждом шаге",
+                    );
                 if let Some(dir) = &self.journal.dir {
                     ui.horizontal(|ui| {
                         ui.weak(format!("Папка сеанса: {}", dir.display()));
@@ -709,7 +1006,9 @@ impl App {
                         .desired_width(f32::INFINITY),
                 );
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if (ui.button("Записать заметку").clicked() || enter) && !self.journal.note.trim().is_empty() {
+                if (ui.button("Записать заметку").clicked() || enter)
+                    && !self.journal.note.trim().is_empty()
+                {
                     note = Some(std::mem::take(&mut self.journal.note));
                 }
                 ui.separator();

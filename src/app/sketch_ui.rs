@@ -5,14 +5,14 @@ use glam::{DVec2, DVec3};
 
 use crate::camera::Camera;
 use crate::model::{
-    bulge_through, segment_points, Dim, DimMode, DimRef, PathPoint, Pick, Plane, Relation, Sketch, SketchShape,
-    MIN_SIZE,
+    bulge_through, segment_points, Dim, DimMode, DimRef, PathPoint, Pick, Plane, Relation, Sketch,
+    SketchShape, MIN_SIZE,
 };
 use crate::sketch::{arc_center, arc_radius, cubic_points, OpKind, SnapKind, SnapTargets};
 
 use super::{
-    drag_value, draw_shape, fmt_mm, paint_region_fill, parse_number, sketch_ref_exists, App, ERROR_COLOR, SELECT_COLOR,
-    SKETCH_COLOR,
+    drag_value, draw_shape, fmt_mm, paint_region_fill, parse_number, sketch_ref_exists, App,
+    ERROR_COLOR, SELECT_COLOR, SKETCH_COLOR,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,12 +50,24 @@ pub(super) enum GroupDrag {
     Scale { anchor: DVec2, last: f64 },
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct LineChain {
+    pub(super) tip: DVec2,
+    pub(super) tip_pick: Option<Pick>,
+    pub(super) origin: DVec2,
+    pub(super) origin_pick: Option<Pick>,
+}
+
 pub(super) struct SketchEdit {
     pub(super) id: u64,
     pub(super) tool: Tool,
     pub(super) selected: Option<usize>,
-    /// Индекс открытого контура, к которому пристраиваются новые отрезки и дуги.
+    /// Индекс открытого контура, к которому пристраиваются новые сегменты (`Tool::Arc` / `Tool::Bezier`).
     pub(super) chain: Option<usize>,
+    /// Текущая цепочка независимых отрезков для `Tool::Line`.
+    pub(super) line_chain: Option<LineChain>,
+    /// Индексы отрезков, добавленных в текущей цепочке `Tool::Line` (по порядку).
+    pub(super) line_segments: Vec<usize>,
     /// Конец текущей дуги (третий щелчок задаёт её выпуклость).
     pub(super) arc_end: Option<DVec2>,
     /// Привязка конца дуги (сохраняется на втором щелчке для `Tool::Arc`).
@@ -86,6 +98,8 @@ pub(super) struct SketchEdit {
     pub(super) dragging_dim: Option<usize>,
     /// Перетаскиваемая точка контура: (индекс фигуры, индекс точки).
     pub(super) drag_vertex: Option<(usize, usize)>,
+    /// Цель привязки под перетаскиваемой точкой (сцепляется при отпускании).
+    pub(super) drag_vertex_snap: Option<Pick>,
     /// Вытягиваемые касательные векторы Безье при рисовании: (фигура, точка, замыкание_на_0).
     pub(super) bezier_drag: Option<(usize, usize, bool)>,
     /// Перетаскиваемая ручка вектора Безье в режиме выбора: (фигура, точка, это_out).
@@ -125,6 +139,8 @@ impl SketchEdit {
             tool: Tool::Line,
             selected: None,
             chain: None,
+            line_chain: None,
+            line_segments: Vec::new(),
             arc_end: None,
             arc_end_pick: None,
             arc_start_pick: None,
@@ -145,6 +161,7 @@ impl SketchEdit {
             labels: Vec::new(),
             dragging_dim: None,
             drag_vertex: None,
+            drag_vertex_snap: None,
             bezier_drag: None,
             drag_handle: None,
             drag_segment: None,
@@ -169,6 +186,9 @@ impl SketchEdit {
 
     pub(super) fn stop_chain(&mut self) {
         self.chain = None;
+        self.line_chain = None;
+        self.line_segments.clear();
+        self.drag_vertex_snap = None;
         self.arc_end = None;
         self.arc_end_pick = None;
         self.bezier_drag = None;
@@ -245,7 +265,27 @@ fn draw_rel_badge(painter: &Painter, at: Pos2, label: &str, color: Color32) {
     let r = Rect::from_center_size(at, Vec2::new(14.0, 14.0));
     painter.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(24, 34, 44, 220));
     painter.rect_stroke(r, 3.0, Stroke::new(1.0, color), egui::StrokeKind::Middle);
-    painter.text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(10.0), color);
+    painter.text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(10.0),
+        color,
+    );
+}
+
+/// Чёткая вертикальная или горизонтальная полоска-обозначение рядом с выровненной линией.
+fn draw_axis_badge(painter: &Painter, at: Pos2, horizontal: bool, color: Color32) {
+    let r = Rect::from_center_size(at, Vec2::new(14.0, 14.0));
+    painter.rect_filled(r, 3.0, Color32::from_rgba_unmultiplied(24, 34, 44, 220));
+    painter.rect_stroke(r, 3.0, Stroke::new(1.0, color), egui::StrokeKind::Middle);
+    let c = r.center();
+    let half = if horizontal {
+        Vec2::new(4.5, 0.0)
+    } else {
+        Vec2::new(0.0, 4.5)
+    };
+    painter.line_segment([c - half, c + half], Stroke::new(2.2, color));
 }
 
 /// Значок активной привязки под курсором и краткая подпись её типа.
@@ -254,7 +294,12 @@ fn draw_snap_marker(painter: &Painter, c: Pos2, kind: SnapKind) {
     let stroke = Stroke::new(1.8, color);
     match kind {
         SnapKind::Vertex => {
-            painter.rect_stroke(Rect::from_center_size(c, Vec2::splat(10.0)), 0.0, stroke, egui::StrokeKind::Middle);
+            painter.rect_stroke(
+                Rect::from_center_size(c, Vec2::splat(10.0)),
+                0.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
         }
         SnapKind::Midpoint => {
             let r = 6.0;
@@ -290,12 +335,20 @@ fn draw_snap_marker(painter: &Painter, c: Pos2, kind: SnapKind) {
             painter.circle_stroke(c, 5.0, stroke);
         }
     }
-    painter.text(c + Vec2::new(10.0, -10.0), Align2::LEFT_BOTTOM, kind.label(), FontId::proportional(11.0), color);
+    painter.text(
+        c + Vec2::new(10.0, -10.0),
+        Align2::LEFT_BOTTOM,
+        kind.label(),
+        FontId::proportional(11.0),
+        color,
+    );
 }
 
 /// Все незаблокированные точки фигуры `si` для передачи решателю при её перетаскивании.
 pub(super) fn unlocked_shape_points(sketch: &Sketch, si: usize) -> Vec<(usize, usize)> {
-    let Some(shape) = sketch.shapes.get(si) else { return vec![] };
+    let Some(shape) = sketch.shapes.get(si) else {
+        return vec![];
+    };
     (0..shape.points().len())
         .filter(|&pi| !sketch.is_point_locked(si, pi))
         .map(|pi| (si, pi))
@@ -303,7 +356,9 @@ pub(super) fn unlocked_shape_points(sketch: &Sketch, si: usize) -> Vec<(usize, u
 }
 
 fn shape_has_any_lock(sketch: &Sketch, si: usize) -> bool {
-    let Some(shape) = sketch.shapes.get(si) else { return false };
+    let Some(shape) = sketch.shapes.get(si) else {
+        return false;
+    };
     (0..shape.points().len()).any(|pi| sketch.is_point_locked(si, pi))
         || matches!(shape, SketchShape::Circle { .. } if sketch.is_locked(DimRef::Circle(si)))
 }
@@ -324,7 +379,9 @@ fn hit_handle(
         if !all && selected != Some(si) {
             continue;
         }
-        let SketchShape::Path { points, .. } = shape else { continue };
+        let SketchShape::Path { points, .. } = shape else {
+            continue;
+        };
         for (pi, pt) in points.iter().enumerate() {
             for (is_out, vec, pos) in [
                 (true, pt.out_vec, pt.out_handle()),
@@ -344,7 +401,13 @@ fn hit_handle(
 }
 
 /// Устанавливает вектор Безье `out_vec`/`in_vec` и при коллинеарности поворачивает противоположный.
-fn set_bezier_handle(pt: &mut PathPoint, is_out: bool, v: DVec2, break_smooth: bool, sync_len: bool) {
+fn set_bezier_handle(
+    pt: &mut PathPoint,
+    is_out: bool,
+    v: DVec2,
+    break_smooth: bool,
+    sync_len: bool,
+) {
     let cur = [v.x, v.y];
     if is_out {
         pt.out_vec = cur;
@@ -359,7 +422,11 @@ fn set_bezier_handle(pt: &mut PathPoint, is_out: bool, v: DVec2, break_smooth: b
         return;
     }
     let dir = v.try_normalize();
-    let opp = if is_out { &mut pt.in_vec } else { &mut pt.out_vec };
+    let opp = if is_out {
+        &mut pt.in_vec
+    } else {
+        &mut pt.out_vec
+    };
     let opp_v = DVec2::from(*opp);
     if sync_len {
         *opp = [-v.x, -v.y];
@@ -394,8 +461,16 @@ fn align_handles_collinear(pt: &mut PathPoint, prefer_out: Option<bool>) {
             }
         }
     };
-    let l_out = if out_len > 1e-9 { out_len } else { in_len.max(8.0) };
-    let l_in = if in_len > 1e-9 { in_len } else { out_len.max(8.0) };
+    let l_out = if out_len > 1e-9 {
+        out_len
+    } else {
+        in_len.max(8.0)
+    };
+    let l_in = if in_len > 1e-9 {
+        in_len
+    } else {
+        out_len.max(8.0)
+    };
     let new_out = dir * l_out;
     let new_in = -dir * l_in;
     pt.out_vec = [new_out.x, new_out.y];
@@ -413,10 +488,22 @@ fn add_vertex_handles(points: &mut [PathPoint], pi: usize, closed: bool, smooth:
     let prev = (pi + n - 1) % n;
     let next = (pi + 1) % n;
     let p = points[pi].pos();
-    let d_in = if has_prev { (p - points[prev].pos()) / 3.0 } else { DVec2::ZERO };
-    let d_out = if has_next { (points[next].pos() - p) / 3.0 } else { DVec2::ZERO };
+    let d_in = if has_prev {
+        (p - points[prev].pos()) / 3.0
+    } else {
+        DVec2::ZERO
+    };
+    let d_out = if has_next {
+        (points[next].pos() - p) / 3.0
+    } else {
+        DVec2::ZERO
+    };
     if smooth {
-        let dir = (d_in + d_out).try_normalize().or_else(|| d_out.try_normalize()).or_else(|| d_in.try_normalize()).unwrap_or(DVec2::X);
+        let dir = (d_in + d_out)
+            .try_normalize()
+            .or_else(|| d_out.try_normalize())
+            .or_else(|| d_in.try_normalize())
+            .unwrap_or(DVec2::X);
         if has_prev {
             let v = -dir * d_in.length().max(6.0);
             points[pi].in_vec = [v.x, v.y];
@@ -434,7 +521,10 @@ fn add_vertex_handles(points: &mut [PathPoint], pi: usize, closed: bool, smooth:
         points[pi].smooth_vec = true;
     } else {
         if has_prev {
-            let n_in = d_in.try_normalize().map(|u| -u * d_in.length().max(6.0)).unwrap_or(DVec2::new(-8.0, 0.0));
+            let n_in = d_in
+                .try_normalize()
+                .map(|u| -u * d_in.length().max(6.0))
+                .unwrap_or(DVec2::new(-8.0, 0.0));
             // Небольшой излом по нормали, чтобы сразу была видна кривизна под углом.
             let perp = DVec2::new(-n_in.y, n_in.x) * 0.35;
             let v = n_in + perp;
@@ -442,7 +532,10 @@ fn add_vertex_handles(points: &mut [PathPoint], pi: usize, closed: bool, smooth:
             points[prev].bulge = 0.0;
         }
         if has_next {
-            let n_out = d_out.try_normalize().map(|u| u * d_out.length().max(6.0)).unwrap_or(DVec2::new(8.0, 0.0));
+            let n_out = d_out
+                .try_normalize()
+                .map(|u| u * d_out.length().max(6.0))
+                .unwrap_or(DVec2::new(8.0, 0.0));
             let perp = DVec2::new(-n_out.y, n_out.x) * 0.35;
             let v = n_out + perp;
             points[pi].out_vec = [v.x, v.y];
@@ -457,8 +550,22 @@ fn make_shape_construction(shape: &mut SketchShape) {
     if let SketchShape::Circle { cx, cy, r } = *shape {
         *shape = SketchShape::Path {
             points: vec![
-                PathPoint { id: 0, x: cx + r, y: cy, bulge: 1.0, construction: true, ..Default::default() },
-                PathPoint { id: 0, x: cx - r, y: cy, bulge: 1.0, construction: true, ..Default::default() },
+                PathPoint {
+                    id: 0,
+                    x: cx + r,
+                    y: cy,
+                    bulge: 1.0,
+                    construction: true,
+                    ..Default::default()
+                },
+                PathPoint {
+                    id: 0,
+                    x: cx - r,
+                    y: cy,
+                    bulge: 1.0,
+                    construction: true,
+                    ..Default::default()
+                },
             ],
             closed: true,
         };
@@ -486,9 +593,10 @@ impl App {
             return true;
         };
         let img_info = self.part.sketch(edit.id).and_then(|s| s.image.clone());
-        let image_aspect = img_info
-            .as_ref()
-            .and_then(|img| self.image_texture(ui.ctx(), &img.path).map(|(_, a)| a as f64));
+        let image_aspect = img_info.as_ref().and_then(|img| {
+            self.image_texture(ui.ctx(), &img.path)
+                .map(|(_, a)| a as f64)
+        });
         if let Some(img) = &img_info {
             self.draw_image(painter, rect, img, &plane);
         }
@@ -514,9 +622,26 @@ impl App {
             .iter()
             .copied()
             .filter(|p| p.length() > 1e-6)
-            .chain(section.vertices.iter().copied().filter(|p| p.length() > 1e-6))
-            .chain(section.midpoints.iter().copied().filter(|p| p.length() > 1e-6))
-            .chain(body_points.iter().filter(|(_, p3)| !hidden(*p3)).map(|(q, _)| *q))
+            .chain(
+                section
+                    .vertices
+                    .iter()
+                    .copied()
+                    .filter(|p| p.length() > 1e-6),
+            )
+            .chain(
+                section
+                    .midpoints
+                    .iter()
+                    .copied()
+                    .filter(|p| p.length() > 1e-6),
+            )
+            .chain(
+                body_points
+                    .iter()
+                    .filter(|(_, p3)| !hidden(*p3))
+                    .map(|(q, _)| *q),
+            )
             .collect();
         // Когда плоскость эскиза рассекает деталь — показываем лёгкую штриховку и контур среза.
         if !section.hatch_lines.is_empty() || !section.edges.is_empty() {
@@ -533,6 +658,10 @@ impl App {
                 painter.line_segment([sa, sb], edge_stroke);
             }
         }
+        let step = self.effective_grid_step(rect);
+        let snap = self.snap;
+        let ctrl_no_snap = ui.input(|i| i.modifiers.ctrl);
+        let snap_objects = self.snap_objects && !ctrl_no_snap;
         let Some(sketch) = self.part.sketch_mut(edit.id) else {
             return true;
         };
@@ -540,21 +669,25 @@ impl App {
 
         let px = 1.0 / cam.scale;
         let pointer = ui.ctx().pointer_latest_pos().filter(|p| rect.contains(*p));
-        let press = ui.input(|i| i.pointer.press_origin()).filter(|p| rect.contains(*p));
+        let press = ui
+            .input(|i| i.pointer.press_origin())
+            .filter(|p| rect.contains(*p));
         let raw_at = |p: Pos2| cam.screen_to_plane(rect, p, &plane);
 
         // Поиск ближайшей объектной точки для привязки + её идентификатор `Pick` для авто-совпадения.
-        let mut own_points: Vec<(DVec2, SnapKind, Option<Pick>)> = Vec::new();
+        let mut own_points: Vec<(DVec2, SnapKind, Option<Pick>, Option<usize>)> = Vec::new();
         let mut own_circles: Vec<(DVec2, f64)> = Vec::new();
         let mut own_seg_lines: Vec<(DVec2, DVec2, DimRef)> = Vec::new();
-        let mut own_lines: Vec<Vec<DVec2>> = Vec::new();
+        let mut own_lines: Vec<(Vec<DVec2>, usize)> = Vec::new();
         for (si, s) in sketch.shapes.iter().enumerate() {
             for (pi, pt) in s.points().into_iter().enumerate() {
                 let (kind, pick) = match s {
-                    SketchShape::Circle { .. } if pi == 0 => (SnapKind::Center, Pick::Ref(DimRef::Circle(si))),
+                    SketchShape::Circle { .. } if pi == 0 => {
+                        (SnapKind::Center, Pick::Ref(DimRef::Circle(si)))
+                    }
                     _ => (SnapKind::Vertex, Pick::Ref(DimRef::Point(si, pi))),
                 };
-                own_points.push((pt, kind, Some(pick)));
+                own_points.push((pt, kind, Some(pick), Some(si)));
             }
             if let SketchShape::Circle { cx, cy, r } = *s {
                 let c = DVec2::new(cx, cy);
@@ -565,7 +698,7 @@ impl App {
                     c + DVec2::new(0.0, r),
                     c - DVec2::new(0.0, r),
                 ] {
-                    own_points.push((q, SnapKind::Quadrant, None));
+                    own_points.push((q, SnapKind::Quadrant, None, Some(si)));
                 }
             }
             let mut k = 0;
@@ -575,18 +708,34 @@ impl App {
                 } else {
                     let mut pts = vec![a];
                     segment_points(a, b, bulge, &mut pts);
-                    own_lines.push(pts);
+                    own_lines.push((pts, si));
                 }
                 if let Some(mid) = sketch.pick_pos(Pick::Mid(si, k)) {
-                    own_points.push((mid, SnapKind::Midpoint, Some(Pick::Mid(si, k))));
+                    own_points.push((mid, SnapKind::Midpoint, Some(Pick::Mid(si, k)), Some(si)));
                 }
                 if bulge.abs() > 1e-9 && (b - a).length() > 1e-9 {
-                    own_points.push((arc_center(a, b, bulge), SnapKind::Center, None));
+                    own_points.push((arc_center(a, b, bulge), SnapKind::Center, None, Some(si)));
                 }
                 k += 1;
             }
         }
-        own_points.push((DVec2::ZERO, SnapKind::Vertex, Some(Pick::Ref(DimRef::Origin))));
+        own_points.push((
+            DVec2::ZERO,
+            SnapKind::Vertex,
+            Some(Pick::Ref(DimRef::Origin)),
+            None,
+        ));
+        let shape_meta: Vec<(bool, usize)> = sketch
+            .shapes
+            .iter()
+            .map(|s| (matches!(s, SketchShape::Circle { .. }), s.points().len()))
+            .collect();
+        let coincident_pairs: Vec<(DimRef, DimRef)> = sketch
+            .relations
+            .iter()
+            .filter(|rel| rel.kind == Relation::Coincident && !rel.a_mid && !rel.b_mid)
+            .map(|rel| (rel.a, rel.b))
+            .collect();
 
         let closest_on_seg = |a: DVec2, b: DVec2, p: DVec2| -> Option<(DVec2, f64)> {
             let d = b - a;
@@ -599,18 +748,90 @@ impl App {
             Some((q, (q - p).length()))
         };
 
-        let nearest_snap = |raw: DVec2| -> Option<(DVec2, Option<Pick>, SnapKind)> {
-            if !self.snap_objects {
+        #[derive(Clone, Copy)]
+        enum SnapExclude {
+            None,
+            Point(usize, usize),
+            Segment(usize, usize),
+            Shape(usize),
+        }
+
+        let nearest_snap_ex = |raw: DVec2,
+                               exclude: SnapExclude|
+         -> Option<(DVec2, Option<Pick>, SnapKind)> {
+            if !snap_objects {
                 return None;
             }
-            let pt_r = 10.0 * px;
+            let same_or_coincident = |self_ref: DimRef, r: DimRef| -> bool {
+                r == self_ref
+                    || coincident_pairs
+                        .iter()
+                        .any(|&(a, b)| (a == self_ref && b == r) || (b == self_ref && a == r))
+            };
+            let is_excluded = |pk: Option<Pick>, owner: Option<usize>| -> bool {
+                match exclude {
+                    SnapExclude::None => false,
+                    SnapExclude::Shape(es) => owner == Some(es),
+                    SnapExclude::Point(es, ep) => {
+                        let (is_circ, n) = shape_meta.get(es).copied().unwrap_or((false, 0));
+                        match pk {
+                            Some(Pick::Ref(r)) => {
+                                let self_ref = if is_circ && ep == 0 {
+                                    DimRef::Circle(es)
+                                } else {
+                                    DimRef::Point(es, ep)
+                                };
+                                same_or_coincident(self_ref, r)
+                            }
+                            Some(Pick::Mid(ms, mseg)) if ms == es => {
+                                mseg == ep || (n > 0 && (mseg + 1) % n == ep)
+                            }
+                            _ => false,
+                        }
+                    }
+                    SnapExclude::Segment(es, eseg) => {
+                        let (_, n) = shape_meta.get(es).copied().unwrap_or((false, 0));
+                        let end = if n > 0 { (eseg + 1) % n } else { 0 };
+                        match pk {
+                            Some(Pick::Mid(ms, mseg)) => ms == es && mseg == eseg,
+                            Some(Pick::Ref(r)) => {
+                                same_or_coincident(DimRef::Point(es, eseg), r)
+                                    || same_or_coincident(DimRef::Point(es, end), r)
+                            }
+                            _ => false,
+                        }
+                    }
+                }
+            };
+            let pt_r = 14.0 * px;
             let pt_hit = own_points
                 .iter()
                 .copied()
-                .chain(ext_points.iter().map(|&(q, kind, ext_ref)| (q, kind, Some(Pick::Ref(ext_ref)))))
-                .chain(section.vertices.iter().map(|&q| (q, SnapKind::Vertex, Some(Pick::Fixed(q)))))
-                .chain(section.midpoints.iter().map(|&q| (q, SnapKind::Midpoint, Some(Pick::Fixed(q)))))
-                .chain(body_points.iter().filter(|(_, p3)| !hidden(*p3)).map(|(q, _)| (*q, SnapKind::Vertex, Some(Pick::Fixed(*q)))))
+                .filter(|&(_, _, pk, owner)| !is_excluded(pk, owner))
+                .map(|(q, kind, pk, _)| (q, kind, pk))
+                .chain(
+                    ext_points
+                        .iter()
+                        .map(|&(q, kind, ext_ref)| (q, kind, Some(Pick::Ref(ext_ref)))),
+                )
+                .chain(
+                    section
+                        .vertices
+                        .iter()
+                        .map(|&q| (q, SnapKind::Vertex, Some(Pick::Fixed(q)))),
+                )
+                .chain(
+                    section
+                        .midpoints
+                        .iter()
+                        .map(|&q| (q, SnapKind::Midpoint, Some(Pick::Fixed(q)))),
+                )
+                .chain(
+                    body_points
+                        .iter()
+                        .filter(|(_, p3)| !hidden(*p3))
+                        .map(|(q, _)| (*q, SnapKind::Vertex, Some(Pick::Fixed(*q)))),
+                )
                 .map(|(q, kind, pk)| ((q, pk, kind), (q - raw).length()))
                 .filter(|(_, d)| *d < pt_r)
                 .min_by(|a, b| a.1.total_cmp(&b.1))
@@ -620,7 +841,7 @@ impl App {
             }
             // Если характерной точки рядом нет — привязываемся к ближайшей точке на окружности или линии
             // (своей, другого закрытого эскиза или видимого ребра тела).
-            let curve_r = 9.0 * px;
+            let curve_r = 10.0 * px;
             let mut best: Option<(f64, DVec2, Option<Pick>, SnapKind)> = None;
             let mut consider = |dist: f64, pt: DVec2, pk: Option<Pick>, kind: SnapKind| {
                 if dist < curve_r && best.is_none_or(|(bd, _, _, _)| dist < bd) {
@@ -631,16 +852,43 @@ impl App {
                 if r > 1e-6 {
                     let v = raw - c;
                     let len = v.length();
-                    let q = if len > 1e-9 { c + v / len * r } else { c + DVec2::X * r };
+                    let q = if len > 1e-9 {
+                        c + v / len * r
+                    } else {
+                        c + DVec2::X * r
+                    };
                     consider((len - r).abs(), q, None, SnapKind::OnCircle);
                 }
             }
             for &(a, b, seg_ref) in ext_seg_lines.iter().chain(own_seg_lines.iter()) {
+                let skip_seg = match exclude {
+                    SnapExclude::None => false,
+                    SnapExclude::Point(es, _) | SnapExclude::Shape(es) => {
+                        matches!(seg_ref, DimRef::Segment(ss, _) if ss == es)
+                    }
+                    SnapExclude::Segment(es, eseg) => {
+                        matches!(seg_ref, DimRef::Segment(ss, sseg) if ss == es && sseg == eseg)
+                    }
+                };
+                if skip_seg {
+                    continue;
+                }
                 if let Some((q, d)) = closest_on_seg(a, b, raw) {
                     consider(d, q, Some(Pick::Ref(seg_ref)), SnapKind::OnLine);
                 }
             }
-            for poly in ext_lines.iter().chain(own_lines.iter()) {
+            for poly in ext_lines {
+                for w in poly.windows(2) {
+                    if let Some((q, d)) = closest_on_seg(w[0], w[1], raw) {
+                        consider(d, q, None, SnapKind::OnLine);
+                    }
+                }
+            }
+            for (poly, si) in &own_lines {
+                if matches!(exclude, SnapExclude::Shape(es) | SnapExclude::Point(es, _) if *si == es)
+                {
+                    continue;
+                }
                 for w in poly.windows(2) {
                     if let Some((q, d)) = closest_on_seg(w[0], w[1], raw) {
                         consider(d, q, None, SnapKind::OnLine);
@@ -663,37 +911,60 @@ impl App {
             }
             best.map(|(_, q, pk, kind)| (q, pk, kind))
         };
-        let nearest_object = |raw: DVec2| nearest_snap(raw).map(|(q, _, _)| q);
-        let step = self.grid_step.max(0.1);
-        let snap = self.snap;
-        let snap_pt = |raw: DVec2| {
-            if let Some(q) = nearest_object(raw) {
+        let snap_pt_ex = |raw: DVec2, exclude: SnapExclude| {
+            if let Some((q, _, _)) = nearest_snap_ex(raw, exclude) {
                 return q;
             }
-            if snap { (raw / step).round() * step } else { raw }
-        };
-        let snap_with_pick = |raw: DVec2| -> (DVec2, Option<Pick>) {
-            if let Some((q, pk, _)) = nearest_snap(raw) {
-                return (q, pk);
+            if snap {
+                (raw / step).round() * step
+            } else {
+                raw
             }
-            (if snap { (raw / step).round() * step } else { raw }, None)
         };
+        let snap_pt = |raw: DVec2| snap_pt_ex(raw, SnapExclude::None);
+        let pick_at_exact = |pt: DVec2, exclude: Option<(usize, usize)>| -> Option<Pick> {
+            if !snap_objects {
+                return None;
+            }
+            own_points
+                .iter()
+                .copied()
+                .map(|(q, kind, pk, _)| (q, kind, pk))
+                .filter(|(_, _, pk)| match (exclude, pk) {
+                    (Some((es, ep)), Some(Pick::Ref(DimRef::Point(s, p)))) => {
+                        !(*s == es && *p == ep)
+                    }
+                    _ => true,
+                })
+                .chain(
+                    ext_points
+                        .iter()
+                        .map(|&(q, kind, ext_ref)| (q, kind, Some(Pick::Ref(ext_ref)))),
+                )
+                .find(|(q, _, pk)| pk.is_some() && (*q - pt).length() < 1e-4)
+                .and_then(|(_, _, pk)| pk)
+        };
+        let snap_with_pick_ex =
+            |raw: DVec2, exclude: Option<(usize, usize)>| -> (DVec2, Option<Pick>) {
+                let ex = exclude.map_or(SnapExclude::None, |(es, ep)| SnapExclude::Point(es, ep));
+                if let Some((q, pk, _)) = nearest_snap_ex(raw, ex) {
+                    return (q, pk);
+                }
+                let pt = if snap {
+                    (raw / step).round() * step
+                } else {
+                    raw
+                };
+                let pk = pick_at_exact(pt, exclude);
+                (pt, pk)
+            };
+        let snap_with_pick = |raw: DVec2| snap_with_pick_ex(raw, None);
 
         let primary = egui::PointerButton::Primary;
         let no_focus = ui.memory(|m| m.focused().is_none());
 
-        let finish_chain = |sketch: &Sketch, edit: &mut SketchEdit| {
-            let ended = edit.chain.take();
-            edit.arc_end = None;
-            edit.arc_end_pick = None;
-            edit.bezier_drag = None;
-            if let Some(i) = ended {
-                if let Some(SketchShape::Path { points, .. }) = sketch.shapes.get(i) {
-                    if points.len() < 2 {
-                        // Незавершённая точка удалится ниже.
-                    }
-                }
-            }
+        let finish_chain = |edit: &mut SketchEdit| {
+            edit.stop_chain();
         };
         if no_focus && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.dim_edit.is_some() {
@@ -705,18 +976,28 @@ impl App {
             } else if edit.arc_center_pt.is_some() {
                 edit.stop_arc_center();
                 self.status.clear();
-            } else if edit.chain.is_some() {
-                finish_chain(sketch, edit);
+            } else if edit.chain.is_some() || edit.line_chain.is_some() {
+                finish_chain(edit);
             } else {
                 self.exit_sketch();
                 return true;
             }
         }
+        if no_focus
+            && ui.input(|i| i.key_pressed(egui::Key::Backspace))
+            && edit.line_chain.is_some()
+        {
+            pop_last_line_segment(sketch, edit);
+        }
 
         // Перетаскивание подписи размера за саму подпись — в любом инструменте.
         if resp.drag_started_by(primary) {
             if let Some(p) = press {
-                edit.dragging_dim = edit.labels.iter().find(|(r, _)| r.expand(4.0).contains(p)).map(|&(_, i)| i);
+                edit.dragging_dim = edit
+                    .labels
+                    .iter()
+                    .find(|(r, _)| r.expand(4.0).contains(p))
+                    .map(|&(_, i)| i);
             }
         }
         if let Some(i) = edit.dragging_dim {
@@ -735,7 +1016,10 @@ impl App {
 
         // Удаление незавершённых пустых контуров (одна точка без отрезков).
         if edit.chain.is_none() {
-            let empty_at = sketch.shapes.iter().position(|s| matches!(s, SketchShape::Path { points, .. } if points.len() < 2));
+            let empty_at = sketch
+                .shapes
+                .iter()
+                .position(|s| matches!(s, SketchShape::Path { points, .. } if points.len() < 2));
             if let Some(i) = empty_at {
                 sketch.remove_shape(i);
                 if edit.selected == Some(i) {
@@ -754,11 +1038,24 @@ impl App {
             edit.dim_first = None;
             self.dim_edit = None;
         } else if no_focus && ui.input(|i| i.key_pressed(egui::Key::Delete)) {
-            edit.stop_chain();
-            if let Some(i) = edit.selected.take().filter(|&i| i < sketch.shapes.len()) {
-                sketch.remove_shape(i);
+            if edit.line_chain.is_some() {
+                if edit.line_segments.is_empty() {
+                    edit.stop_chain();
+                    edit.selected = None;
+                } else {
+                    pop_last_line_segment(sketch, edit);
+                    edit.stop_chain();
+                    edit.selected = None;
+                }
                 self.dim_edit = None;
                 edit.dim_first = None;
+            } else {
+                edit.stop_chain();
+                if let Some(i) = edit.selected.take().filter(|&i| i < sketch.shapes.len()) {
+                    sketch.remove_shape(i);
+                    self.dim_edit = None;
+                    edit.dim_first = None;
+                }
             }
         }
 
@@ -766,12 +1063,17 @@ impl App {
         let mut extrude_from_sketch: Option<bool> = None;
         if edit.tool == Tool::Regions {
             let regs = sketch.extract_regions();
-            edit.pre_regions.retain(|pt| regs.iter().any(|r| r.contains_point(*pt)));
+            edit.pre_regions
+                .retain(|pt| regs.iter().any(|r| r.contains_point(*pt)));
             let cursor_2d = pointer.and_then(raw_at);
             let hovered = cursor_2d.and_then(|p| regs.iter().position(|r| r.contains_point(p)));
             if clicked {
                 if let Some(hi) = hovered {
-                    if let Some(at) = edit.pre_regions.iter().position(|&pt| regs[hi].contains_point(pt)) {
+                    if let Some(at) = edit
+                        .pre_regions
+                        .iter()
+                        .position(|&pt| regs[hi].contains_point(pt))
+                    {
                         edit.pre_regions.remove(at);
                     } else {
                         edit.pre_regions.push(regs[hi].anchor);
@@ -792,11 +1094,19 @@ impl App {
                     } else {
                         Stroke::new(1.5, Color32::WHITE)
                     };
-                    let outer_s: Vec<Pos2> = r.outer_poly.iter().map(|q| cam.project(rect, plane.to_world(*q))).collect();
+                    let outer_s: Vec<Pos2> = r
+                        .outer_poly
+                        .iter()
+                        .map(|q| cam.project(rect, plane.to_world(*q)))
+                        .collect();
                     let holes_s: Vec<Vec<Pos2>> = r
                         .hole_polys
                         .iter()
-                        .map(|hp| hp.iter().map(|q| cam.project(rect, plane.to_world(*q))).collect())
+                        .map(|hp| {
+                            hp.iter()
+                                .map(|q| cam.project(rect, plane.to_world(*q)))
+                                .collect()
+                        })
                         .collect();
                     paint_region_fill(painter, &outer_s, &holes_s, fill, stroke);
                 }
@@ -834,38 +1144,71 @@ impl App {
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.strong("Дуга: центр, радиус и углы");
-                        egui::Grid::new("arc_center_grid").num_columns(4).show(ui, |ui| {
-                            ui.label("Центр X");
-                            ui.add(drag_value(&mut edit.arc_cx).speed(0.25).max_decimals(1).suffix(" мм"));
-                            ui.label("Y");
-                            ui.add(drag_value(&mut edit.arc_cy).speed(0.25).max_decimals(1).suffix(" мм"));
-                            ui.end_row();
-                            ui.label("Радиус");
-                            ui.add(drag_value(&mut edit.arc_r).speed(0.25).range(MIN_SIZE..=1e5).max_decimals(1).suffix(" мм"));
-                            let prev_ccw = edit.arc_ccw;
-                            ui.checkbox(&mut edit.arc_ccw, "Против час.");
-                            if edit.arc_ccw != prev_ccw {
-                                if let Some((prev, sweep)) = edit.arc_sweep {
-                                    let swapped = if edit.arc_ccw {
-                                        let m = sweep.rem_euclid(360.0);
-                                        if m < 1e-3 { 360.0 } else { m }
-                                    } else {
-                                        let m = (-sweep).rem_euclid(360.0);
-                                        -if m < 1e-3 { 360.0 } else { m }
-                                    };
-                                    edit.arc_sweep = Some((prev, swapped));
+                        egui::Grid::new("arc_center_grid")
+                            .num_columns(4)
+                            .show(ui, |ui| {
+                                ui.label("Центр X");
+                                ui.add(
+                                    drag_value(&mut edit.arc_cx)
+                                        .speed(0.25)
+                                        .max_decimals(1)
+                                        .suffix(" мм"),
+                                );
+                                ui.label("Y");
+                                ui.add(
+                                    drag_value(&mut edit.arc_cy)
+                                        .speed(0.25)
+                                        .max_decimals(1)
+                                        .suffix(" мм"),
+                                );
+                                ui.end_row();
+                                ui.label("Радиус");
+                                ui.add(
+                                    drag_value(&mut edit.arc_r)
+                                        .speed(0.25)
+                                        .range(MIN_SIZE..=1e5)
+                                        .max_decimals(1)
+                                        .suffix(" мм"),
+                                );
+                                let prev_ccw = edit.arc_ccw;
+                                ui.checkbox(&mut edit.arc_ccw, "Против час.");
+                                if edit.arc_ccw != prev_ccw {
+                                    if let Some((prev, sweep)) = edit.arc_sweep {
+                                        let swapped = if edit.arc_ccw {
+                                            let m = sweep.rem_euclid(360.0);
+                                            if m < 1e-3 {
+                                                360.0
+                                            } else {
+                                                m
+                                            }
+                                        } else {
+                                            let m = (-sweep).rem_euclid(360.0);
+                                            -if m < 1e-3 { 360.0 } else { m }
+                                        };
+                                        edit.arc_sweep = Some((prev, swapped));
+                                    }
                                 }
-                            }
-                            ui.end_row();
-                            ui.label("Угол нач.");
-                            ui.add(drag_value(&mut edit.arc_a0).speed(1.0).max_decimals(1).suffix("°"));
-                            ui.label("кон.");
-                            ui.add(drag_value(&mut edit.arc_a1).speed(1.0).max_decimals(1).suffix("°"));
-                            ui.end_row();
-                        });
+                                ui.end_row();
+                                ui.label("Угол нач.");
+                                ui.add(
+                                    drag_value(&mut edit.arc_a0)
+                                        .speed(1.0)
+                                        .max_decimals(1)
+                                        .suffix("°"),
+                                );
+                                ui.label("кон.");
+                                ui.add(
+                                    drag_value(&mut edit.arc_a1)
+                                        .speed(1.0)
+                                        .max_decimals(1)
+                                        .suffix("°"),
+                                );
+                                ui.end_row();
+                            });
                         ui.horizontal(|ui| {
                             build_arc = ui.button("Построить").clicked();
-                            if edit.arc_center_pt.is_some() && ui.button("Сброс клика").clicked() {
+                            if edit.arc_center_pt.is_some() && ui.button("Сброс клика").clicked()
+                            {
                                 edit.stop_arc_center();
                             }
                         });
@@ -874,7 +1217,13 @@ impl App {
                 });
             if build_arc {
                 let c = DVec2::new(edit.arc_cx, edit.arc_cy);
-                match SketchShape::arc_from_center(c, edit.arc_r, edit.arc_a0, edit.arc_a1, edit.arc_ccw) {
+                match SketchShape::arc_from_center(
+                    c,
+                    edit.arc_r,
+                    edit.arc_a0,
+                    edit.arc_a1,
+                    edit.arc_ccw,
+                ) {
                     Ok(mut shape) => {
                         if edit.construction_mode {
                             make_shape_construction(&mut shape);
@@ -890,59 +1239,73 @@ impl App {
         }
 
         // Автоматическая привязка `Coincident` для только что поставленной точки (при рисовании).
-        let auto_bind = |sketch: &mut Sketch, shape_idx: usize, pt_idx: usize, target: Option<Pick>| {
-            let Some(pk) = target else { return };
-            let self_pick = match sketch.shapes.get(shape_idx) {
-                Some(SketchShape::Circle { .. }) => Pick::Ref(DimRef::Circle(shape_idx)),
-                _ => Pick::Ref(DimRef::Point(shape_idx, pt_idx)),
+        let auto_bind =
+            |sketch: &mut Sketch, shape_idx: usize, pt_idx: usize, target: Option<Pick>| {
+                bind_sketch_point(sketch, shape_idx, pt_idx, target);
             };
-            if pk == self_pick {
-                return;
-            }
-            if let Pick::Ref(DimRef::Point(ts, _)) = pk {
-                if ts == shape_idx {
-                    return;
-                }
-            }
-            if let Pick::Ref(DimRef::Segment(ts, seg)) = pk {
-                if ts == shape_idx {
-                    let n = sketch.shapes.get(shape_idx).map_or(0, |s| s.points().len());
-                    if seg == pt_idx || (n > 0 && (seg + 1) % n == pt_idx) {
-                        return;
-                    }
-                }
-            }
-            let _ = sketch.align(pk, self_pick, Relation::Coincident);
-        };
 
         // Пока тащат подпись размера, инструменты рисования не работают.
-        match if dragging_label { Tool::Dimension } else { edit.tool } {
-            Tool::Line | Tool::Arc => {
-                let min_loop = if edit.tool == Tool::Line { 3 } else { 2 };
-                let ends = |sketch: &Sketch, chain: usize| match sketch.shapes.get(chain) {
-                    Some(SketchShape::Path { points, .. }) if !points.is_empty() => {
-                        Some((points[0].pos(), points[points.len() - 1].pos(), points.len()))
+        match if dragging_label {
+            Tool::Dimension
+        } else {
+            edit.tool
+        } {
+            Tool::Line => {
+                let target_info = pointer.and_then(raw_at).map(|raw| {
+                    if let Some(lc) = edit.line_chain.filter(|_| edit.line_segments.len() >= 2) {
+                        if (lc.origin - raw).length() < 14.0 * px {
+                            return (lc.origin, lc.origin_pick);
+                        }
                     }
+                    snap_with_pick(raw)
+                });
+                let target = target_info.map(|(p, _)| p);
+
+                if let (true, Some((p, snap_pk))) = (clicked, target_info) {
+                    push_line_segment(sketch, edit, p, snap_pk);
+                }
+                if resp.double_clicked()
+                    || (no_focus && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    finish_chain(edit);
+                }
+                if let (Some(lc), Some(t)) = (edit.line_chain, target) {
+                    chain_preview = Some(vec![lc.tip, t]);
+                }
+            }
+            Tool::Arc => {
+                let min_loop = 2;
+                let ends = |sketch: &Sketch, chain: usize| match sketch.shapes.get(chain) {
+                    Some(SketchShape::Path { points, .. }) if !points.is_empty() => Some((
+                        points[0].pos(),
+                        points[points.len() - 1].pos(),
+                        points.len(),
+                    )),
                     _ => None,
                 };
                 // Рядом с началом контура (или вершиной петли) курсор «прилипает» к нему для замыкания.
                 let loop_snap = |sketch: &Sketch, raw: DVec2| -> Option<DVec2> {
                     let c = edit.chain?;
-                    let SketchShape::Path { points, .. } = sketch.shapes.get(c)? else { return None };
+                    let SketchShape::Path { points, .. } = sketch.shapes.get(c)? else {
+                        return None;
+                    };
                     if points.len() < min_loop {
                         return None;
                     }
                     points[..=points.len() - min_loop]
                         .iter()
                         .map(|pt| (pt.pos(), (pt.pos() - raw).length()))
-                        .filter(|(_, d)| *d < 10.0 * px)
+                        .filter(|(_, d)| *d < 14.0 * px)
                         .min_by(|a, b| a.1.total_cmp(&b.1))
                         .map(|(p, _)| p)
                 };
-                let target_info = pointer.and_then(raw_at).map(|raw| match loop_snap(sketch, raw) {
-                    Some(pt) => (pt, None),
-                    None => snap_with_pick(raw),
-                });
+                let target_info =
+                    pointer
+                        .and_then(raw_at)
+                        .map(|raw| match loop_snap(sketch, raw) {
+                            Some(pt) => (pt, None),
+                            None => snap_with_pick(raw),
+                        });
                 let target = target_info.map(|(p, _)| p);
 
                 if let (true, Some((p, snap_pk))) = (clicked, target_info) {
@@ -968,47 +1331,23 @@ impl App {
                         }
                         Some((c, (_first, last, _n))) => {
                             let close_at = |sketch: &Sketch, end: DVec2| -> Option<usize> {
-                                let SketchShape::Path { points, .. } = sketch.shapes.get(c)? else { return None };
+                                let SketchShape::Path { points, .. } = sketch.shapes.get(c)? else {
+                                    return None;
+                                };
                                 if points.len() < min_loop {
                                     return None;
                                 }
-                                (0..=points.len() - min_loop).find(|&k| (end - points[k].pos()).length() < 1e-9)
+                                (0..=points.len() - min_loop)
+                                    .find(|&k| (end - points[k].pos()).length() < 1e-9)
                             };
-                            if edit.tool == Tool::Line {
-                                match close_at(sketch, p) {
-                                    Some(0) => {
-                                        if let Some(SketchShape::Path { closed, .. }) = sketch.shapes.get_mut(c) {
-                                            *closed = true;
-                                        }
-                                        edit.stop_chain();
-                                    }
-                                    Some(k) => {
-                                        if let Some(new_idx) = sketch.split_closed_loop(c, k, 0.0, edit.construction_mode) {
-                                            edit.selected = Some(new_idx);
-                                        }
-                                    }
-                                    None if (p - last).length() > MIN_SIZE => {
-                                        if let Some(SketchShape::Path { points, .. }) = sketch.shapes.get_mut(c) {
-                                            points.push(PathPoint {
-                                                id: 0,
-                                                x: p.x,
-                                                y: p.y,
-                                                bulge: 0.0,
-                                                construction: edit.construction_mode,
-                                                ..Default::default()
-                                            });
-                                            let pi = points.len() - 1;
-                                            auto_bind(sketch, c, pi, snap_pk);
-                                        }
-                                    }
-                                    None => {}
-                                }
-                            } else if let Some(end) = edit.arc_end.take() {
+                            if let Some(end) = edit.arc_end.take() {
                                 let end_pick = edit.arc_end_pick.take();
                                 let end_bulge = bulge_through(last, end, p);
                                 match close_at(sketch, end) {
                                     Some(0) => {
-                                        if let Some(SketchShape::Path { points, closed }) = sketch.shapes.get_mut(c) {
+                                        if let Some(SketchShape::Path { points, closed }) =
+                                            sketch.shapes.get_mut(c)
+                                        {
                                             let last_i = points.len() - 1;
                                             points[last_i].bulge = end_bulge;
                                             points[last_i].construction = edit.construction_mode;
@@ -1017,12 +1356,19 @@ impl App {
                                         edit.stop_chain();
                                     }
                                     Some(k) => {
-                                        if let Some(new_idx) = sketch.split_closed_loop(c, k, end_bulge, edit.construction_mode) {
+                                        if let Some(new_idx) = sketch.split_closed_loop(
+                                            c,
+                                            k,
+                                            end_bulge,
+                                            edit.construction_mode,
+                                        ) {
                                             edit.selected = Some(new_idx);
                                         }
                                     }
                                     None => {
-                                        if let Some(SketchShape::Path { points, .. }) = sketch.shapes.get_mut(c) {
+                                        if let Some(SketchShape::Path { points, .. }) =
+                                            sketch.shapes.get_mut(c)
+                                        {
                                             let last_i = points.len() - 1;
                                             points[last_i].bulge = end_bulge;
                                             points[last_i].construction = edit.construction_mode;
@@ -1046,14 +1392,20 @@ impl App {
                         }
                     }
                 }
-                if resp.double_clicked() || (no_focus && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                    finish_chain(sketch, edit);
+                if resp.double_clicked()
+                    || (no_focus && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    finish_chain(edit);
                 }
 
-                if let (Some((_, last, _)), Some(t)) = (edit.chain.and_then(|c| ends(sketch, c)), target) {
+                if let (Some((_, last, _)), Some(t)) =
+                    (edit.chain.and_then(|c| ends(sketch, c)), target)
+                {
                     let mut pts = vec![last];
                     match edit.arc_end {
-                        Some(end) => segment_points(last, end, bulge_through(last, end, t), &mut pts),
+                        Some(end) => {
+                            segment_points(last, end, bulge_through(last, end, t), &mut pts)
+                        }
                         None => pts.push(t),
                     }
                     chain_preview = Some(pts);
@@ -1062,23 +1414,34 @@ impl App {
             Tool::Bezier => {
                 // Полилиния с кривизной на касательных векторах Безье:
                 // клик = острый угол, зажать и потянуть = коллинеарные векторы, Alt + потянуть = под углом.
-                let min_loop = |points: &[PathPoint]| if points.iter().any(|q| q.has_handles()) { 2 } else { 3 };
-                let loop_snap = |sketch: &Sketch, chain: Option<usize>, raw: DVec2| -> Option<DVec2> {
-                    let c = chain?;
-                    let SketchShape::Path { points, .. } = sketch.shapes.get(c)? else { return None };
-                    let ml = min_loop(points);
-                    if points.len() < ml {
-                        return None;
+                let min_loop = |points: &[PathPoint]| {
+                    if points.iter().any(|q| q.has_handles()) {
+                        2
+                    } else {
+                        3
                     }
-                    points[..=points.len() - ml]
-                        .iter()
-                        .map(|pt| (pt.pos(), (pt.pos() - raw).length()))
-                        .filter(|(_, d)| *d < 10.0 * px)
-                        .min_by(|a, b| a.1.total_cmp(&b.1))
-                        .map(|(p, _)| p)
                 };
+                let loop_snap =
+                    |sketch: &Sketch, chain: Option<usize>, raw: DVec2| -> Option<DVec2> {
+                        let c = chain?;
+                        let SketchShape::Path { points, .. } = sketch.shapes.get(c)? else {
+                            return None;
+                        };
+                        let ml = min_loop(points);
+                        if points.len() < ml {
+                            return None;
+                        }
+                        points[..=points.len() - ml]
+                            .iter()
+                            .map(|pt| (pt.pos(), (pt.pos() - raw).length()))
+                            .filter(|(_, d)| *d < 14.0 * px)
+                            .min_by(|a, b| a.1.total_cmp(&b.1))
+                            .map(|(p, _)| p)
+                    };
                 let close_at = |sketch: &Sketch, c: usize, end: DVec2| -> Option<usize> {
-                    let SketchShape::Path { points, .. } = sketch.shapes.get(c)? else { return None };
+                    let SketchShape::Path { points, .. } = sketch.shapes.get(c)? else {
+                        return None;
+                    };
                     let ml = min_loop(points);
                     if points.len() < ml {
                         return None;
@@ -1086,10 +1449,12 @@ impl App {
                     (0..=points.len() - ml).find(|&k| (end - points[k].pos()).length() < 1e-9)
                 };
                 let press_pt = if resp.drag_started_by(primary) {
-                    press.and_then(raw_at).map(|raw| match loop_snap(sketch, edit.chain, raw) {
-                        Some(pt) => (pt, None),
-                        None => snap_with_pick(raw),
-                    })
+                    press
+                        .and_then(raw_at)
+                        .map(|raw| match loop_snap(sketch, edit.chain, raw) {
+                            Some(pt) => (pt, None),
+                            None => snap_with_pick(raw),
+                        })
                 } else {
                     None
                 };
@@ -1098,10 +1463,12 @@ impl App {
                     && !resp.dragged_by(primary)
                     && !resp.drag_stopped_by(primary)
                 {
-                    pointer.and_then(raw_at).map(|raw| match loop_snap(sketch, edit.chain, raw) {
-                        Some(pt) => (pt, None),
-                        None => snap_with_pick(raw),
-                    })
+                    pointer
+                        .and_then(raw_at)
+                        .map(|raw| match loop_snap(sketch, edit.chain, raw) {
+                            Some(pt) => (pt, None),
+                            None => snap_with_pick(raw),
+                        })
                 } else {
                     None
                 };
@@ -1109,7 +1476,10 @@ impl App {
                 if resp.drag_started_by(primary) {
                     edit.bezier_drag = None;
                 }
-                if let Some(((p, snap_pk), start_drag)) = press_pt.map(|x| (x, true)).or_else(|| click_pt.map(|x| (x, false))) {
+                if let Some(((p, snap_pk), start_drag)) = press_pt
+                    .map(|x| (x, true))
+                    .or_else(|| click_pt.map(|x| (x, false)))
+                {
                     match edit.chain {
                         None => {
                             sketch.shapes.push(SketchShape::Path {
@@ -1134,7 +1504,9 @@ impl App {
                         }
                         Some(c) => match close_at(sketch, c, p) {
                             Some(0) => {
-                                if let Some(SketchShape::Path { closed, .. }) = sketch.shapes.get_mut(c) {
+                                if let Some(SketchShape::Path { closed, .. }) =
+                                    sketch.shapes.get_mut(c)
+                                {
                                     *closed = true;
                                 }
                                 if start_drag {
@@ -1144,14 +1516,21 @@ impl App {
                                 }
                             }
                             Some(k) => {
-                                if let Some(new_idx) = sketch.split_closed_loop(c, k, 0.0, edit.construction_mode) {
+                                if let Some(new_idx) =
+                                    sketch.split_closed_loop(c, k, 0.0, edit.construction_mode)
+                                {
                                     edit.selected = Some(new_idx);
                                 }
                             }
                             None => {
-                                let last = sketch.shapes.get(c).and_then(|s| s.points().last().copied());
+                                let last = sketch
+                                    .shapes
+                                    .get(c)
+                                    .and_then(|s| s.points().last().copied());
                                 if last.is_some_and(|l| (p - l).length() > MIN_SIZE) {
-                                    if let Some(SketchShape::Path { points, .. }) = sketch.shapes.get_mut(c) {
+                                    if let Some(SketchShape::Path { points, .. }) =
+                                        sketch.shapes.get_mut(c)
+                                    {
                                         points.push(PathPoint {
                                             id: 0,
                                             x: p.x,
@@ -1193,8 +1572,16 @@ impl App {
                                         pt.in_vec = [-v.x, -v.y];
                                     }
                                     let ang = v.y.atan2(v.x).to_degrees();
-                                    let kind = if pt.smooth_vec { "коллинеарно" } else { "под углом (Alt)" };
-                                    custom_readout = Some(format!("L{} · {}° ({kind})", fmt_mm(v.length()), fmt_mm(ang)));
+                                    let kind = if pt.smooth_vec {
+                                        "коллинеарно"
+                                    } else {
+                                        "под углом (Alt)"
+                                    };
+                                    custom_readout = Some(format!(
+                                        "L{} · {}° ({kind})",
+                                        fmt_mm(v.length()),
+                                        fmt_mm(ang)
+                                    ));
                                 }
                             }
                         }
@@ -1207,20 +1594,28 @@ impl App {
                     }
                 }
 
-                if resp.double_clicked() || (no_focus && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                    finish_chain(sketch, edit);
+                if resp.double_clicked()
+                    || (no_focus && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    finish_chain(edit);
                 }
 
                 if edit.bezier_drag.is_none() {
                     if let (Some(c), Some(raw)) = (edit.chain, pointer.and_then(raw_at)) {
                         let t = loop_snap(sketch, Some(c), raw).unwrap_or_else(|| snap_pt(raw));
-                        if let Some(SketchShape::Path { points, closed: false }) = sketch.shapes.get(c) {
+                        if let Some(SketchShape::Path {
+                            points,
+                            closed: false,
+                        }) = sketch.shapes.get(c)
+                        {
                             if let Some(last) = points.last() {
                                 let a = last.pos();
                                 let c1 = last.out_handle();
                                 let mut c2 = t;
                                 if let Some(first) = points.first() {
-                                    if points.len() >= min_loop(points) && (t - first.pos()).length() < 1e-9 {
+                                    if points.len() >= min_loop(points)
+                                        && (t - first.pos()).length() < 1e-9
+                                    {
                                         c2 = first.in_handle();
                                     }
                                 }
@@ -1254,7 +1649,9 @@ impl App {
                             let a1 = (p.y - c.y).atan2(p.x - c.x).to_degrees();
                             edit.arc_a1 = a1;
                             let start_pick = edit.arc_start_pick.take();
-                            if let Ok(mut shape) = SketchShape::arc_from_center(c, r, a0, a1, edit.arc_ccw) {
+                            if let Ok(mut shape) =
+                                SketchShape::arc_from_center(c, r, a0, a1, edit.arc_ccw)
+                            {
                                 if edit.construction_mode {
                                     make_shape_construction(&mut shape);
                                 }
@@ -1292,12 +1689,19 @@ impl App {
                     painter.circle_filled(sc, 3.5, Color32::WHITE);
                     if let (Some(r), Some(a0)) = (edit.arc_center_radius, edit.arc_start_deg) {
                         let a1 = (p.y - c.y).atan2(p.x - c.x).to_degrees();
-                        if let Ok(shape) = SketchShape::arc_from_center(c, r, a0, a1, edit.arc_ccw) {
+                        if let Ok(shape) = SketchShape::arc_from_center(c, r, a0, a1, edit.arc_ccw)
+                        {
                             preview = Some(shape);
                         }
-                        painter.line_segment([sc, cam.project(rect, plane.to_world(p))], Stroke::new(1.0, Color32::from_gray(160)));
+                        painter.line_segment(
+                            [sc, cam.project(rect, plane.to_world(p))],
+                            Stroke::new(1.0, Color32::from_gray(160)),
+                        );
                     } else {
-                        painter.line_segment([sc, cam.project(rect, plane.to_world(p))], Stroke::new(1.0, Color32::WHITE));
+                        painter.line_segment(
+                            [sc, cam.project(rect, plane.to_world(p))],
+                            Stroke::new(1.0, Color32::WHITE),
+                        );
                     }
                 }
             }
@@ -1320,8 +1724,13 @@ impl App {
                                 let v = cur - pt.pos();
                                 set_bezier_handle(pt, is_out, v, alt, sync_len);
                                 let ang = v.y.atan2(v.x).to_degrees();
-                                let kind = if pt.smooth_vec { "коллинеарно" } else { "под углом" };
-                                let txt = format!("L{} · {}° ({kind})", fmt_mm(v.length()), fmt_mm(ang));
+                                let kind = if pt.smooth_vec {
+                                    "коллинеарно"
+                                } else {
+                                    "под углом"
+                                };
+                                let txt =
+                                    format!("L{} · {}° ({kind})", fmt_mm(v.length()), fmt_mm(ang));
                                 self.status = txt.clone();
                                 custom_readout = Some(txt);
                             }
@@ -1351,7 +1760,10 @@ impl App {
                                     .map(|(i, _)| i);
                                 if let (Some(pi), Some(anchor)) = (near, pts.get(p0).copied()) {
                                     edit.vertex_drag = Some(if pi == p0 {
-                                        VertexDrag::Shape { si: s0, last: p }
+                                        VertexDrag::Shape {
+                                            si: s0,
+                                            last: anchor,
+                                        }
                                     } else {
                                         VertexDrag::Resize { si: s0, pi, anchor }
                                     });
@@ -1363,7 +1775,15 @@ impl App {
                 if let Some(vd) = edit.vertex_drag {
                     if resp.drag_stopped_by(primary) || !resp.dragged_by(primary) {
                         edit.vertex_drag = None;
-                    } else if let Some(cur) = pointer.and_then(raw_at).map(snap_pt) {
+                    } else if let Some(raw_cur) = pointer.and_then(raw_at) {
+                        let cur = match vd {
+                            VertexDrag::Shape { si, .. } => {
+                                snap_pt_ex(raw_cur, SnapExclude::Shape(si))
+                            }
+                            VertexDrag::Resize { si, pi, .. } => {
+                                snap_pt_ex(raw_cur, SnapExclude::Point(si, pi))
+                            }
+                        };
                         match vd {
                             VertexDrag::Shape { si, last } => {
                                 edit.selected = Some(si);
@@ -1385,13 +1805,24 @@ impl App {
                                     if let Some(shape) = sketch.shapes.get_mut(si) {
                                         if let Some(v) = shape.points().get(pi).copied() {
                                             let (old, new) = (v - anchor, cur - anchor);
-                                            let ratio = |n: f64, o: f64| if o.abs() > 1e-9 { n / o } else { 1.0 };
-                                            let (mut sx, mut sy) = (ratio(new.x, old.x), ratio(new.y, old.y));
+                                            let ratio = |n: f64, o: f64| {
+                                                if o.abs() > 1e-9 {
+                                                    n / o
+                                                } else {
+                                                    1.0
+                                                }
+                                            };
+                                            let (mut sx, mut sy) =
+                                                (ratio(new.x, old.x), ratio(new.y, old.y));
                                             if proportional && old.length() > 1e-9 {
                                                 sx = new.length() / old.length();
                                                 sy = sx;
                                             }
-                                            if sx.is_finite() && sy.is_finite() && sx.abs() > 0.01 && sy.abs() > 0.01 {
+                                            if sx.is_finite()
+                                                && sy.is_finite()
+                                                && sx.abs() > 0.01
+                                                && sy.abs() > 0.01
+                                            {
                                                 shape.stretch(anchor, sx, sy);
                                             }
                                         }
@@ -1403,24 +1834,39 @@ impl App {
                     }
                 }
                 // Сначала пробуем схватить точку контура (или центр круга), иначе — фигуру целиком.
-                if resp.drag_started_by(primary) && edit.drag_handle.is_none() && edit.vertex_drag.is_none() {
+                if resp.drag_started_by(primary)
+                    && edit.drag_handle.is_none()
+                    && edit.vertex_drag.is_none()
+                {
+                    edit.drag_vertex_snap = None;
                     edit.drag_vertex = press.and_then(raw_at).and_then(|p| {
-                        sketch.shapes.iter().enumerate().find_map(|(si, s)| match s {
-                            SketchShape::Path { points, .. } => {
-                                points.iter().position(|q| (q.pos() - p).length() < 8.0 * px).map(|pi| (si, pi))
-                            }
-                            SketchShape::Circle { cx, cy, .. } if (DVec2::new(*cx, *cy) - p).length() < 8.0 * px => {
-                                Some((si, 0))
-                            }
-                            _ => None,
-                        })
+                        sketch
+                            .shapes
+                            .iter()
+                            .enumerate()
+                            .find_map(|(si, s)| match s {
+                                SketchShape::Path { points, .. } => points
+                                    .iter()
+                                    .position(|q| (q.pos() - p).length() < 8.0 * px)
+                                    .map(|pi| (si, pi)),
+                                SketchShape::Circle { cx, cy, .. }
+                                    if (DVec2::new(*cx, *cy) - p).length() < 8.0 * px =>
+                                {
+                                    Some((si, 0))
+                                }
+                                _ => None,
+                            })
                     });
                 }
                 if let Some((si, pi)) = edit.drag_vertex {
                     edit.selected = Some(si);
                     if sketch.is_point_locked(si, pi) {
                         self.status = "Элемент зафиксирован замочком".into();
-                    } else if let Some(cur) = pointer.and_then(raw_at).map(snap_pt) {
+                    } else if let Some((cur, snap_pk)) = pointer
+                        .and_then(raw_at)
+                        .map(|raw| snap_with_pick_ex(raw, Some((si, pi))))
+                    {
+                        edit.drag_vertex_snap = snap_pk;
                         match sketch.shapes.get_mut(si) {
                             Some(SketchShape::Path { points, .. }) => {
                                 if let Some(point) = points.get_mut(pi) {
@@ -1435,11 +1881,17 @@ impl App {
                         sketch.solve_relations(&[(si, pi)]);
                     }
                     if resp.drag_stopped_by(primary) || !resp.dragged_by(primary) {
+                        let snap_pk = edit.drag_vertex_snap.take();
+                        if resp.drag_stopped_by(primary) && snap_pk.is_some() {
+                            bind_sketch_point(sketch, si, pi, snap_pk);
+                            sketch.solve_relations(&[]);
+                        }
                         edit.drag_vertex = None;
                     }
                 }
-                let mut dragging_vertex =
-                    edit.drag_handle.is_some() || edit.drag_vertex.is_some() || edit.vertex_drag.is_some();
+                let mut dragging_vertex = edit.drag_handle.is_some()
+                    || edit.drag_vertex.is_some()
+                    || edit.vertex_drag.is_some();
                 let pick = |sketch: &Sketch, p: DVec2| {
                     sketch
                         .shapes
@@ -1451,19 +1903,25 @@ impl App {
                         .map(|(i, _)| i)
                 };
                 // Картинка-подложка: щелчок выбирает её, перетаскивание сдвигает, угловые маркеры меняют размер.
-                let image_box = sketch
-                    .image
-                    .as_ref()
-                    .zip(image_aspect)
-                    .map(|(i, a)| (DVec2::new(i.x, i.y), DVec2::new(i.x + i.width, i.y + i.width * a)));
-                let on_image = |p: DVec2| image_box.is_some_and(|(lo, hi)| p.cmpge(lo).all() && p.cmple(hi).all());
+                let image_box = sketch.image.as_ref().zip(image_aspect).map(|(i, a)| {
+                    (
+                        DVec2::new(i.x, i.y),
+                        DVec2::new(i.x + i.width, i.y + i.width * a),
+                    )
+                });
+                let on_image = |p: DVec2| {
+                    image_box.is_some_and(|(lo, hi)| p.cmpge(lo).all() && p.cmple(hi).all())
+                };
                 let handle_hit = |p: DVec2, sel: bool| {
                     let (lo, hi) = image_box?;
                     if !sel {
                         return None;
                     }
                     let corners = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)];
-                    corners.iter().position(|c| (*c - p).length() < 10.0 * px).map(|i| corners[(i + 2) % 4])
+                    corners
+                        .iter()
+                        .position(|c| (*c - p).length() < 10.0 * px)
+                        .map(|i| corners[(i + 2) % 4])
                 };
                 if resp.drag_started_by(primary) && !dragging_vertex {
                     edit.image_drag = None;
@@ -1479,15 +1937,18 @@ impl App {
                 } else if clicked {
                     let p = pointer.and_then(raw_at);
                     edit.image_sel = p.is_some_and(|p| {
-                        pick(sketch, p).is_none() && (on_image(p) || handle_hit(p, edit.image_sel).is_some())
+                        pick(sketch, p).is_none()
+                            && (on_image(p) || handle_hit(p, edit.image_sel).is_some())
                     });
                 }
                 if let Some(drag) = edit.image_drag {
                     if resp.drag_stopped_by(primary) || !resp.dragged_by(primary) {
                         edit.image_drag = None;
-                    } else if let (Some(cur), Some(img), Some(aspect)) =
-                        (pointer.and_then(raw_at), sketch.image.as_mut(), image_aspect)
-                    {
+                    } else if let (Some(cur), Some(img), Some(aspect)) = (
+                        pointer.and_then(raw_at),
+                        sketch.image.as_mut(),
+                        image_aspect,
+                    ) {
                         match drag {
                             ImageDrag::Move(last) => {
                                 img.x += cur.x - last.x;
@@ -1498,19 +1959,36 @@ impl App {
                                 let d = cur - anchor;
                                 let width = ((d.x.abs() + d.y.abs() / aspect) / 2.0).max(MIN_SIZE);
                                 img.width = width;
-                                img.x = if d.x >= 0.0 { anchor.x } else { anchor.x - width };
-                                img.y = if d.y >= 0.0 { anchor.y } else { anchor.y - width * aspect };
+                                img.x = if d.x >= 0.0 {
+                                    anchor.x
+                                } else {
+                                    anchor.x - width
+                                };
+                                img.y = if d.y >= 0.0 {
+                                    anchor.y
+                                } else {
+                                    anchor.y - width * aspect
+                                };
                             }
                         }
                     }
                 }
                 // Скругление или фаска угла: щелчок по вершине выбранной фигуры отмечает её (или снимает отметку).
-                let corner_mode = matches!(edit.op, Some(OpKind::CornerFillet | OpKind::CornerChamfer));
+                let corner_mode =
+                    matches!(edit.op, Some(OpKind::CornerFillet | OpKind::CornerChamfer));
                 let mut corner_click = false;
                 if corner_mode && clicked && !dragging_vertex {
-                    let hit = edit.selected.zip(pointer.and_then(raw_at)).and_then(|(si, p)| {
-                        sketch.shapes.get(si)?.points().iter().position(|q| (*q - p).length() < 9.0 * px)
-                    });
+                    let hit = edit
+                        .selected
+                        .zip(pointer.and_then(raw_at))
+                        .and_then(|(si, p)| {
+                            sketch
+                                .shapes
+                                .get(si)?
+                                .points()
+                                .iter()
+                                .position(|q| (*q - p).length() < 9.0 * px)
+                        });
                     if let Some(vi) = hit {
                         match edit.corners.iter().position(|&c| c == vi) {
                             Some(at) => drop(edit.corners.remove(at)),
@@ -1536,10 +2014,15 @@ impl App {
                         })
                     });
                     let elem_hit = pos_raw.and_then(|p| match sketch.pick_ref(p, 8.0 * px) {
-                        Some(r @ (DimRef::Segment(..) | DimRef::Circle(_) | DimRef::Ext(_, _, _, true))) => Some(r),
+                        Some(
+                            r @ (DimRef::Segment(..)
+                            | DimRef::Circle(_)
+                            | DimRef::Ext(_, _, _, true)),
+                        ) => Some(r),
                         _ => None,
                     });
-                    if ctrl || (pt_hit.is_none() && edit.elem_sel.len() == 1 && elem_hit.is_some()) {
+                    if ctrl || (pt_hit.is_none() && edit.elem_sel.len() == 1 && elem_hit.is_some())
+                    {
                         if let Some(r) = elem_hit {
                             edit.points_sel.clear();
                             if edit.elem_sel.contains(&r) {
@@ -1556,7 +2039,9 @@ impl App {
                     } else {
                         edit.elem_sel.clear();
                         match pt_hit {
-                            Some(r) if edit.points_sel.contains(&r) => edit.points_sel.retain(|x| *x != r),
+                            Some(r) if edit.points_sel.contains(&r) => {
+                                edit.points_sel.retain(|x| *x != r)
+                            }
                             Some(r) => {
                                 if edit.points_sel.len() >= 2 {
                                     edit.points_sel.clear();
@@ -1574,25 +2059,36 @@ impl App {
                     edit.selected = None;
                 }
                 let group_box = (!edit.multi.is_empty()).then(|| {
-                    edit.multi.iter().flat_map(|&i| sketch.shapes[i].outline()).fold(
-                        (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
-                        |(lo, hi), p| (lo.min(p), hi.max(p)),
-                    )
+                    edit.multi
+                        .iter()
+                        .flat_map(|&i| sketch.shapes[i].outline())
+                        .fold(
+                            (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+                            |(lo, hi), p| (lo.min(p), hi.max(p)),
+                        )
                 });
                 let on_member = |sketch: &Sketch, multi: &[usize], p: DVec2| {
-                    multi.iter().any(|&i| sketch.shapes[i].outline_distance(p) < 8.0 * px)
+                    multi
+                        .iter()
+                        .any(|&i| sketch.shapes[i].outline_distance(p) < 8.0 * px)
                 };
                 let group_handle = |p: DVec2| {
                     let (lo, hi) = group_box?;
                     let corners = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)];
-                    corners.iter().position(|c| (*c - p).length() < 10.0 * px).map(|i| corners[(i + 2) % 4])
+                    corners
+                        .iter()
+                        .position(|c| (*c - p).length() < 10.0 * px)
+                        .map(|i| corners[(i + 2) % 4])
                 };
                 if group_box.is_some() && edit.image_drag.is_none() {
                     if resp.drag_started_by(primary) && !dragging_vertex {
                         edit.group_drag = None;
                         if let Some(p) = press.and_then(raw_at) {
                             if let Some(anchor) = group_handle(p) {
-                                edit.group_drag = Some(GroupDrag::Scale { anchor, last: (p - anchor).length().max(1e-9) });
+                                edit.group_drag = Some(GroupDrag::Scale {
+                                    anchor,
+                                    last: (p - anchor).length().max(1e-9),
+                                });
                             } else if on_member(sketch, &edit.multi, p) {
                                 edit.group_drag = Some(GroupDrag::Move(p));
                             }
@@ -1607,13 +2103,20 @@ impl App {
                                     None => edit.multi.push(i),
                                 }
                             }
-                        } else if p.is_some_and(|p| group_handle(p).is_none() && !on_member(sketch, &edit.multi, p)) {
+                        } else if p.is_some_and(|p| {
+                            group_handle(p).is_none() && !on_member(sketch, &edit.multi, p)
+                        }) {
                             edit.multi.clear();
                         }
                     }
                 } else if clicked && ui.input(|i| i.modifiers.shift) {
                     if let Some(i) = pointer.and_then(raw_at).and_then(|p| pick(sketch, p)) {
-                        edit.multi = edit.selected.into_iter().filter(|&s| s != i).chain([i]).collect();
+                        edit.multi = edit
+                            .selected
+                            .into_iter()
+                            .filter(|&s| s != i)
+                            .chain([i])
+                            .collect();
                     }
                 }
                 if let Some(drag) = edit.group_drag {
@@ -1635,7 +2138,10 @@ impl App {
                             GroupDrag::Scale { anchor, last } => {
                                 let now = (cur - anchor).length();
                                 let factor = now / last;
-                                if now > 1e-6 && factor.is_finite() && (0.05..20.0).contains(&factor) {
+                                if now > 1e-6
+                                    && factor.is_finite()
+                                    && (0.05..20.0).contains(&factor)
+                                {
                                     let mut g_pinned = Vec::new();
                                     for &i in &edit.multi {
                                         if !shape_has_any_lock(sketch, i) {
@@ -1668,12 +2174,44 @@ impl App {
                                 edit.drag_arc = Some((si, seg));
                             } else if let Some((si, seg)) = sketch.nearest_line(p, 8.0 * px) {
                                 edit.selected = Some(si);
-                                edit.drag_segment = Some((si, seg, snap_pt(p)));
+                                let anchor = if snap_objects {
+                                    if let Some(mid) = sketch
+                                        .pick_pos(Pick::Mid(si, seg))
+                                        .filter(|m| (*m - p).length() < 14.0 * px)
+                                    {
+                                        mid
+                                    } else if let Some((a, b, _)) =
+                                        sketch.shapes.get(si).and_then(|s| s.segment(seg))
+                                    {
+                                        closest_on_seg(a, b, p)
+                                            .map_or_else(|| snap_pt(p), |(q, _)| q)
+                                    } else {
+                                        snap_pt(p)
+                                    }
+                                } else {
+                                    snap_pt(p)
+                                };
+                                edit.drag_segment = Some((si, seg, anchor));
                             }
                         }
                         if edit.drag_segment.is_none() && edit.drag_arc.is_none() {
                             edit.selected = pick(sketch, p);
-                            edit.move_last = edit.selected.map(|_| snap_pt(p));
+                            edit.move_last = edit.selected.map(|si| {
+                                if snap_objects {
+                                    if let Some((q, _, _, _)) = own_points
+                                        .iter()
+                                        .copied()
+                                        .filter(|&(_, _, _, owner)| owner == Some(si))
+                                        .map(|item| (item, (item.0 - p).length()))
+                                        .filter(|(_, d)| *d < 14.0 * px)
+                                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                                        .map(|(item, _)| item)
+                                    {
+                                        return q;
+                                    }
+                                }
+                                snap_pt(p)
+                            });
                         }
                     }
                 } else if clicked {
@@ -1689,7 +2227,9 @@ impl App {
                     } else if let Some(cur) = pointer.and_then(raw_at).map(snap_pt) {
                         if sketch.is_locked(DimRef::Segment(si, seg)) {
                             self.status = "Дуга зафиксирована замочком".into();
-                        } else if let Some(seg_pts) = sketch.shapes.get(si).and_then(|s| s.segment(seg)) {
+                        } else if let Some(seg_pts) =
+                            sketch.shapes.get(si).and_then(|s| s.segment(seg))
+                        {
                             let (a, b, _) = seg_pts;
                             let new_bulge = bulge_through(a, b, cur);
                             if new_bulge.abs() > 1e-6 && (b - a).length() > 1e-9 {
@@ -1707,7 +2247,9 @@ impl App {
                                 }
                                 if let Some((next, new_r)) = edited {
                                     let size_dim = Dim::Size(DimRef::Segment(si, seg));
-                                    if sketch.dims.contains(&size_dim) && !sketch.is_driven(&size_dim) {
+                                    if sketch.dims.contains(&size_dim)
+                                        && !sketch.is_driven(&size_dim)
+                                    {
                                         sketch.set_dim_target(size_dim, new_r);
                                     }
                                     let has_rel = |pi: usize| {
@@ -1731,7 +2273,10 @@ impl App {
                 if let Some((si, seg, last)) = edit.drag_segment {
                     if resp.drag_stopped_by(primary) || !resp.dragged_by(primary) {
                         edit.drag_segment = None;
-                    } else if let Some(cur) = pointer.and_then(raw_at).map(snap_pt) {
+                    } else if let Some(cur) = pointer
+                        .and_then(raw_at)
+                        .map(|raw| snap_pt_ex(raw, SnapExclude::Segment(si, seg)))
+                    {
                         let d = cur - last;
                         if d.length_squared() > 1e-20 {
                             let n_pts = sketch.shapes.get(si).map_or(0, |s| s.points().len());
@@ -1760,8 +2305,14 @@ impl App {
                         }
                     }
                 }
-                if resp.dragged_by(primary) && edit.drag_segment.is_none() && edit.drag_arc.is_none() {
-                    let cur = pointer.and_then(raw_at).map(snap_pt);
+                if resp.dragged_by(primary)
+                    && edit.drag_segment.is_none()
+                    && edit.drag_arc.is_none()
+                {
+                    let cur = edit
+                        .selected
+                        .zip(pointer.and_then(raw_at))
+                        .map(|(i, raw)| snap_pt_ex(raw, SnapExclude::Shape(i)));
                     if let (Some(last), Some(i), Some(cur)) = (edit.move_last, edit.selected, cur) {
                         let d = cur - last;
                         if d.length_squared() > 1e-20 {
@@ -1793,7 +2344,12 @@ impl App {
                     let (mut shape, valid) = if edit.tool == Tool::Rect {
                         let (lo, size) = (a.min(b), (b - a).abs());
                         (
-                            SketchShape::Rect { x: lo.x, y: lo.y, w: size.x, h: size.y },
+                            SketchShape::Rect {
+                                x: lo.x,
+                                y: lo.y,
+                                w: size.x,
+                                h: size.y,
+                            },
                             size.x >= MIN_SIZE && size.y >= MIN_SIZE,
                         )
                     } else {
@@ -1801,7 +2357,14 @@ impl App {
                         if snap {
                             r = (r / step).round() * step;
                         }
-                        (SketchShape::Circle { cx: a.x, cy: a.y, r }, r >= MIN_SIZE)
+                        (
+                            SketchShape::Circle {
+                                cx: a.x,
+                                cy: a.y,
+                                r,
+                            },
+                            r >= MIN_SIZE,
+                        )
                     };
                     if edit.construction_mode {
                         make_shape_construction(&mut shape);
@@ -1814,7 +2377,9 @@ impl App {
                             let idx = sketch.shapes.len() - 1;
                             edit.selected = Some(idx);
                             if is_circle {
-                                if let Some((_, Some(pk))) = press.and_then(raw_at).map(snap_with_pick) {
+                                if let Some((_, Some(pk))) =
+                                    press.and_then(raw_at).map(snap_with_pick)
+                                {
                                     auto_bind(sketch, idx, 0, Some(pk));
                                 }
                             }
@@ -1833,7 +2398,10 @@ impl App {
         if edit.tool == Tool::Trim && !dragging_label {
             if let Some(p) = pointer.and_then(raw_at) {
                 if let Some(poly) = sketch.trim_preview(p, 10.0 * px) {
-                    let screen_pts: Vec<Pos2> = poly.iter().map(|q| cam.project(rect, plane.to_world(*q))).collect();
+                    let screen_pts: Vec<Pos2> = poly
+                        .iter()
+                        .map(|q| cam.project(rect, plane.to_world(*q)))
+                        .collect();
                     painter.line(screen_pts, Stroke::new(4.0, ERROR_COLOR));
                 }
                 if clicked || resp.dragged_by(primary) {
@@ -1856,11 +2424,18 @@ impl App {
             edit.point_menu = None;
             edit.line_menu = None;
             if let Some(p) = pointer.and_then(raw_at) {
-                if let Some((s, pi, is_out)) = hit_handle(sketch, p, edit.selected, edit.tool == Tool::Bezier, 9.0 * px)
-                {
+                if let Some((s, pi, is_out)) = hit_handle(
+                    sketch,
+                    p,
+                    edit.selected,
+                    edit.tool == Tool::Bezier,
+                    9.0 * px,
+                ) {
                     edit.handle_menu = Some((s, pi, is_out));
                     edit.selected = Some(s);
-                } else if let Some(r @ (DimRef::Point(..) | DimRef::Circle(_))) = sketch.pick_ref(p, 8.0 * px) {
+                } else if let Some(r @ (DimRef::Point(..) | DimRef::Circle(_))) =
+                    sketch.pick_ref(p, 8.0 * px)
+                {
                     edit.point_menu = Some(r);
                     let s = match r {
                         DimRef::Point(s, _) | DimRef::Circle(s) => s,
@@ -2072,8 +2647,11 @@ impl App {
             for (i, s) in sketch.shapes.iter().enumerate() {
                 let is_sel = edit.selected == Some(i) || edit.multi.contains(&i);
                 if is_sel && s.is_closed() && !s.is_construction() {
-                    let outer: Vec<Pos2> =
-                        s.outline().into_iter().map(|q| cam.project(rect, plane.to_world(q))).collect();
+                    let outer: Vec<Pos2> = s
+                        .outline()
+                        .into_iter()
+                        .map(|q| cam.project(rect, plane.to_world(q)))
+                        .collect();
                     paint_region_fill(painter, &outer, &[], fill, Stroke::NONE);
                 }
             }
@@ -2082,11 +2660,22 @@ impl App {
         // Отрисовка фигур эскиза.
         let conflicts = sketch.conflict_refs();
         for (i, s) in sketch.shapes.iter().enumerate() {
-            let color = if edit.selected == Some(i) { SELECT_COLOR } else { SKETCH_COLOR };
+            let color = if edit.selected == Some(i) {
+                SELECT_COLOR
+            } else {
+                SKETCH_COLOR
+            };
             draw_shape(painter, &cam, rect, &plane, s, Stroke::new(2.0, color));
             // Конфликтующие линии, окружности и точки подсвечиваем красным.
             if matches!(s, SketchShape::Circle { .. }) && conflicts.contains(&DimRef::Circle(i)) {
-                draw_shape(painter, &cam, rect, &plane, s, Stroke::new(2.8, ERROR_COLOR));
+                draw_shape(
+                    painter,
+                    &cam,
+                    rect,
+                    &plane,
+                    s,
+                    Stroke::new(2.8, ERROR_COLOR),
+                );
                 if let SketchShape::Circle { cx, cy, .. } = s {
                     let pos = cam.project(rect, plane.to_world(DVec2::new(*cx, *cy)));
                     painter.circle_filled(pos, 4.5, ERROR_COLOR);
@@ -2103,8 +2692,10 @@ impl App {
                         } else {
                             let mut pts = vec![a];
                             s.segment_outline(seg, &mut pts);
-                            let line: Vec<Pos2> =
-                                pts.into_iter().map(|q| cam.project(rect, plane.to_world(q))).collect();
+                            let line: Vec<Pos2> = pts
+                                .into_iter()
+                                .map(|q| cam.project(rect, plane.to_world(q)))
+                                .collect();
                             if s.segment_construction(seg) {
                                 painter.extend(egui::Shape::dashed_line(
                                     &line,
@@ -2121,17 +2712,28 @@ impl App {
                 }
             }
             if let SketchShape::Path { points, closed } = s {
-                let show_handles = edit.selected == Some(i) || edit.chain == Some(i) || edit.tool == Tool::Bezier;
+                let show_handles =
+                    edit.selected == Some(i) || edit.chain == Some(i) || edit.tool == Tool::Bezier;
                 for (pi, p) in points.iter().enumerate() {
                     let pos = cam.project(rect, plane.to_world(p.pos()));
                     if show_handles {
-                        let hc = if p.smooth_vec { HANDLE_COLINEAR_COLOR } else { HANDLE_ANGLE_COLOR };
-                        for (vec, handle) in [(p.in_vec, p.in_handle()), (p.out_vec, p.out_handle())] {
+                        let hc = if p.smooth_vec {
+                            HANDLE_COLINEAR_COLOR
+                        } else {
+                            HANDLE_ANGLE_COLOR
+                        };
+                        for (vec, handle) in
+                            [(p.in_vec, p.in_handle()), (p.out_vec, p.out_handle())]
+                        {
                             if vec != [0.0, 0.0] {
                                 let hp = cam.project(rect, plane.to_world(handle));
                                 painter.line_segment([pos, hp], Stroke::new(1.3, hc));
                                 painter.circle_filled(hp, 4.0, hc);
-                                painter.circle_stroke(hp, 4.5, Stroke::new(1.0, Color32::from_rgb(20, 24, 30)));
+                                painter.circle_stroke(
+                                    hp,
+                                    4.5,
+                                    Stroke::new(1.0, Color32::from_rgb(20, 24, 30)),
+                                );
                             }
                         }
                     }
@@ -2160,12 +2762,23 @@ impl App {
             painter.circle_filled(pos, 4.5, ERROR_COLOR);
             painter.circle_stroke(pos, 7.5, Stroke::new(1.5, ERROR_COLOR));
         }
+        for (q, r) in sketch.arc_special_points() {
+            if conflicts.contains(&r) {
+                let pos = cam.project(rect, plane.to_world(q));
+                painter.circle_filled(pos, 4.5, ERROR_COLOR);
+                painter.circle_stroke(pos, 6.5, Stroke::new(1.5, ERROR_COLOR));
+            }
+        }
 
         // Значки замочков и постоянных взаимосвязей прямо на чертеже.
         for &lk in &sketch.locks {
             match lk {
                 DimRef::Point(s, i) => {
-                    if let Some(q) = sketch.shapes.get(s).and_then(|sh| sh.points().get(i).copied()) {
+                    if let Some(q) = sketch
+                        .shapes
+                        .get(s)
+                        .and_then(|sh| sh.points().get(i).copied())
+                    {
                         let c = cam.project(rect, plane.to_world(q));
                         draw_lock_icon(painter, c + Vec2::new(8.0, -9.0));
                     }
@@ -2204,13 +2817,19 @@ impl App {
             }
         };
         for (ri, rel) in sketch.relations.iter().enumerate() {
-            let rel_color = if sketch.conflict_rels.contains(&ri) { ERROR_COLOR } else { green_rel };
+            let rel_color = if sketch.conflict_rels.contains(&ri) {
+                ERROR_COLOR
+            } else {
+                green_rel
+            };
             match rel.kind {
                 Relation::Coincident => {
                     for (r, mid) in [(rel.a, rel.a_mid), (rel.b, rel.b_mid)] {
                         if let Some(q) = match (r, mid) {
                             (DimRef::Segment(s, i), true) => sketch.pick_pos(Pick::Mid(s, i)),
-                            (DimRef::Point(..) | DimRef::Circle(_), false) => sketch.pick_pos(Pick::Ref(r)),
+                            (DimRef::Point(..) | DimRef::Circle(_), false) => {
+                                sketch.pick_pos(Pick::Ref(r))
+                            }
                             _ => None,
                         } {
                             let c = cam.project(rect, plane.to_world(q));
@@ -2219,17 +2838,36 @@ impl App {
                     }
                 }
                 Relation::Horizontal | Relation::Vertical => {
-                    // Если это оба конца одного отрезка — рисуем бейдж у его середины.
+                    // Рисуем чёткую полоску-обозначение рядом со средней точкой выровненной линии.
                     if let (DimRef::Point(sa, ia), DimRef::Point(sb, ib)) = (rel.a, rel.b) {
                         if sa == sb {
                             if let Some(sh) = sketch.shapes.get(sa) {
                                 let n = sh.points().len();
                                 if n > 0 && ((ia + 1) % n == ib || (ib + 1) % n == ia) {
                                     let seg = if (ia + 1) % n == ib { ia } else { ib };
-                                    if let Some(mid) = sketch.pick_pos(Pick::Mid(sa, seg)) {
-                                        let c = cam.project(rect, plane.to_world(mid));
-                                        let sym = if rel.kind == Relation::Horizontal { "—" } else { "|" };
-                                        draw_rel_badge(painter, c + Vec2::new(0.0, 10.0), sym, rel_color);
+                                    if let Some((a, b, _)) = sh.segment(seg) {
+                                        let sa_s = cam.project(rect, plane.to_world(a));
+                                        let sb_s = cam.project(rect, plane.to_world(b));
+                                        let c = sa_s + (sb_s - sa_s) * 0.5;
+                                        let dir = sb_s - sa_s;
+                                        let horizontal = rel.kind == Relation::Horizontal;
+                                        let mut perp = unit(
+                                            Vec2::new(-dir.y, dir.x),
+                                            if horizontal { Vec2::Y } else { Vec2::X },
+                                        );
+                                        if horizontal {
+                                            if perp.y < 0.0 {
+                                                perp = -perp;
+                                            }
+                                        } else if perp.x < 0.0 {
+                                            perp = -perp;
+                                        }
+                                        draw_axis_badge(
+                                            painter,
+                                            c + perp * 13.0,
+                                            horizontal,
+                                            rel_color,
+                                        );
                                     }
                                 }
                             }
@@ -2275,28 +2913,47 @@ impl App {
             }
         }
 
-        if let (true, Some(img), Some(aspect)) = (edit.image_sel, sketch.image.as_ref(), image_aspect) {
-            let (lo, hi) = (DVec2::new(img.x, img.y), DVec2::new(img.x + img.width, img.y + img.width * aspect));
+        if let (true, Some(img), Some(aspect)) =
+            (edit.image_sel, sketch.image.as_ref(), image_aspect)
+        {
+            let (lo, hi) = (
+                DVec2::new(img.x, img.y),
+                DVec2::new(img.x + img.width, img.y + img.width * aspect),
+            );
             let corners = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)]
                 .map(|c| cam.project(rect, plane.to_world(c)));
             let stroke = Stroke::new(1.5, SELECT_COLOR);
             painter.add(egui::Shape::closed_line(corners.to_vec(), stroke));
             for c in corners {
-                painter.rect_filled(Rect::from_center_size(c, Vec2::splat(9.0)), 1.0, SELECT_COLOR);
+                painter.rect_filled(
+                    Rect::from_center_size(c, Vec2::splat(9.0)),
+                    1.0,
+                    SELECT_COLOR,
+                );
             }
         }
         if !edit.multi.is_empty() && edit.tool == Tool::Select {
-            let (lo, hi) = edit.multi.iter().filter_map(|&i| sketch.shapes.get(i)).flat_map(|s| s.outline()).fold(
-                (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
-                |(lo, hi), p| (lo.min(p), hi.max(p)),
-            );
+            let (lo, hi) = edit
+                .multi
+                .iter()
+                .filter_map(|&i| sketch.shapes.get(i))
+                .flat_map(|s| s.outline())
+                .fold(
+                    (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+                    |(lo, hi), p| (lo.min(p), hi.max(p)),
+                );
             if lo.is_finite() && hi.is_finite() {
                 let corners = [lo, DVec2::new(hi.x, lo.y), hi, DVec2::new(lo.x, hi.y)]
                     .map(|c| cam.project(rect, plane.to_world(c)));
                 let color = Color32::from_rgb(255, 170, 60);
                 let mut closed = corners.to_vec();
                 closed.push(corners[0]);
-                painter.extend(egui::Shape::dashed_line(&closed, Stroke::new(1.5, color), 7.0, 5.0));
+                painter.extend(egui::Shape::dashed_line(
+                    &closed,
+                    Stroke::new(1.5, color),
+                    7.0,
+                    5.0,
+                ));
                 for c in corners {
                     painter.rect_filled(Rect::from_center_size(c, Vec2::splat(9.0)), 1.0, color);
                 }
@@ -2314,7 +2971,11 @@ impl App {
                     let c = cam.project(rect, plane.to_world(q));
                     if edit.corners.contains(&vi) {
                         painter.circle_filled(c, 4.0, Color32::from_rgb(255, 170, 60));
-                        painter.circle_stroke(c, 9.0, Stroke::new(2.0, Color32::from_rgb(255, 170, 60)));
+                        painter.circle_stroke(
+                            c,
+                            9.0,
+                            Stroke::new(2.0, Color32::from_rgb(255, 170, 60)),
+                        );
                     } else {
                         painter.circle_stroke(c, 6.0, Stroke::new(1.5, Color32::WHITE));
                     }
@@ -2326,7 +2987,9 @@ impl App {
         if edit.tool == Tool::Select {
             for (si, shape) in sketch.shapes.iter().enumerate() {
                 for k in (0..).take_while(|&k| shape.segment(k).is_some()) {
-                    let Some(q) = sketch.pick_pos(Pick::Mid(si, k)) else { continue };
+                    let Some(q) = sketch.pick_pos(Pick::Mid(si, k)) else {
+                        continue;
+                    };
                     let c = cam.project(rect, plane.to_world(q));
                     if rect.contains(c) && !edit.points_sel.contains(&Pick::Mid(si, k)) {
                         let r = 3.5;
@@ -2362,12 +3025,20 @@ impl App {
         }
         for r in &edit.points_sel {
             if let Some(q) = sketch.pick_pos(*r) {
-                painter.circle_stroke(cam.project(rect, plane.to_world(q)), 8.0, Stroke::new(2.0, SELECT_COLOR));
+                painter.circle_stroke(
+                    cam.project(rect, plane.to_world(q)),
+                    8.0,
+                    Stroke::new(2.0, SELECT_COLOR),
+                );
             }
         }
         edit.elem_sel.retain(|r| !sketch.ref_outline(*r).is_empty());
         for &r in &edit.elem_sel {
-            let pts: Vec<Pos2> = sketch.ref_outline(r).into_iter().map(|p| cam.project(rect, plane.to_world(p))).collect();
+            let pts: Vec<Pos2> = sketch
+                .ref_outline(r)
+                .into_iter()
+                .map(|p| cam.project(rect, plane.to_world(p)))
+                .collect();
             if pts.len() >= 2 {
                 painter.line(pts, Stroke::new(3.5, SELECT_COLOR));
             }
@@ -2376,6 +3047,7 @@ impl App {
         let mut elem_toggle_lock: Option<DimRef> = None;
         let mut elem_remove_rel: Option<usize> = None;
         let mut elem_open_angle: Option<Dim> = None;
+        let mut elem_make_axis: Option<(usize, usize, bool)> = None;
         if edit.tool == Tool::Select && !edit.elem_sel.is_empty() {
             let sel = edit.elem_sel.clone();
             egui::Area::new(egui::Id::unique("elem_relations"))
@@ -2402,39 +3074,71 @@ impl App {
                             } else if let [r] = sel[..] {
                                 let locked = sketch.is_locked(r);
                                 if ui
-                                    .button(if locked { "🔓 Снять замок" } else { "🔒 Закрепить (замок)" })
+                                    .button(if locked {
+                                        "🔓 Снять замок"
+                                    } else {
+                                        "🔒 Закрепить (замок)"
+                                    })
                                     .clicked()
                                 {
                                     elem_toggle_lock = Some(r);
                                 }
-                                if matches!(r, DimRef::Segment(..))
-                                    && sketch.dim_value(&Dim::Angle(r, DimRef::Origin)).is_some()
-                                    && ui.button("📐 Угол к X (°)").clicked()
-                                {
-                                    elem_open_angle = Some(Dim::Angle(r, DimRef::Origin));
+                                if let DimRef::Segment(si, seg) = r {
+                                    if sketch
+                                        .shapes
+                                        .get(si)
+                                        .and_then(|s| s.segment(seg))
+                                        .is_some_and(|(_, _, b)| b == 0.0)
+                                    {
+                                        if ui.button("— Горизонт.").clicked() {
+                                            elem_make_axis = Some((si, seg, true));
+                                        }
+                                        if ui.button("| Вертик.").clicked() {
+                                            elem_make_axis = Some((si, seg, false));
+                                        }
+                                    }
+                                    if sketch.dim_value(&Dim::Angle(r, DimRef::Origin)).is_some()
+                                        && ui.button("📐 Угол к X (°)").clicked()
+                                    {
+                                        elem_open_angle = Some(Dim::Angle(r, DimRef::Origin));
+                                    }
                                 }
                                 for (ri, rel) in sketch.relations.iter().enumerate() {
                                     if rel.a == r || rel.b == r {
-                                        if ui.small_button(format!("✕ {}", rel.kind.name())).clicked() {
+                                        if ui
+                                            .small_button(format!("✕ {}", rel.kind.name()))
+                                            .clicked()
+                                        {
                                             elem_remove_rel = Some(ri);
                                         }
                                     }
                                 }
                                 ui.weak("или выберите второй отрезок/дугу/круг для связи");
                             }
-                            if ui.small_button("✕").on_hover_text("Снять выбор").clicked() {
+                            if ui.small_button("✕").on_hover_text("Снять выбор").clicked()
+                            {
                                 edit.elem_sel.clear();
                             }
                         });
                     });
                 });
         }
+        if let Some((si, seg, hor)) = elem_make_axis {
+            if let Err(e) = sketch.make_axis(si, seg, hor) {
+                self.status = e;
+            }
+        }
         if let Some(dim) = elem_open_angle {
             let stored = sketch.dims.iter().position(|d| *d == dim);
-            let place = sketch.dim_place(&dim).or_else(|| sketch.ref_outline(match dim {
-                Dim::Angle(a, _) => a,
-                _ => DimRef::Origin,
-            }).first().copied());
+            let place = sketch.dim_place(&dim).or_else(|| {
+                sketch
+                    .ref_outline(match dim {
+                        Dim::Angle(a, _) => a,
+                        _ => DimRef::Origin,
+                    })
+                    .first()
+                    .copied()
+            });
             self.dim_edit = Some(DimEdit {
                 dim,
                 stored,
@@ -2447,7 +3151,11 @@ impl App {
         if let Some(r) = elem_toggle_lock {
             let locked = sketch.toggle_lock(r);
             sketch.solve_relations(&[]);
-            self.status = if locked { "Элемент зафиксирован замочком".into() } else { "Замок снят".into() };
+            self.status = if locked {
+                "Элемент зафиксирован замочком".into()
+            } else {
+                "Замок снят".into()
+            };
         }
         if let Some(ri) = elem_remove_rel {
             if ri < sketch.relations.len() {
@@ -2509,7 +3217,11 @@ impl App {
         if let Some(r) = toggle_lock_ref {
             let locked = sketch.toggle_lock(r);
             sketch.solve_relations(&[]);
-            self.status = if locked { "Точка зафиксирована замочком".into() } else { "Замок снят".into() };
+            self.status = if locked {
+                "Точка зафиксирована замочком".into()
+            } else {
+                "Замок снят".into()
+            };
         }
         if let Some(ri) = remove_rel_idx {
             if ri < sketch.relations.len() {
@@ -2526,9 +3238,27 @@ impl App {
         sketch.prune_dim_places();
         let mut labels = Vec::new();
         for (i, dim) in sketch.dims.iter().enumerate() {
-            draw_dim(painter, &cam, rect, &plane, sketch, dim, sketch.dim_place(dim), i, &mut labels);
+            draw_dim(
+                painter,
+                &cam,
+                rect,
+                &plane,
+                sketch,
+                dim,
+                sketch.dim_place(dim),
+                i,
+                &mut labels,
+            );
         }
         // Подсказка величин при рисовании.
+        if let Some(lc) = edit.line_chain {
+            let tip_s = cam.project(rect, plane.to_world(lc.tip));
+            painter.circle_filled(tip_s, 3.5, SELECT_COLOR);
+            if edit.line_segments.len() >= 2 {
+                let org_s = cam.project(rect, plane.to_world(lc.origin));
+                painter.circle_stroke(org_s, 6.0, Stroke::new(1.2, SELECT_COLOR));
+            }
+        }
         let mut readout = custom_readout;
         if let Some(pts) = chain_preview {
             if readout.is_none() {
@@ -2538,11 +3268,21 @@ impl App {
                     readout = Some(format!("{} мм · {}°", fmt_mm(d.length()), fmt_mm(ang)));
                 }
             }
-            let line: Vec<Pos2> = pts.iter().map(|p| cam.project(rect, plane.to_world(*p))).collect();
+            let line: Vec<Pos2> = pts
+                .iter()
+                .map(|p| cam.project(rect, plane.to_world(*p)))
+                .collect();
             painter.line(line, Stroke::new(1.5, Color32::WHITE));
         }
         if let Some(s) = &preview {
-            draw_shape(painter, &cam, rect, &plane, s, Stroke::new(1.5, Color32::WHITE));
+            draw_shape(
+                painter,
+                &cam,
+                rect,
+                &plane,
+                s,
+                Stroke::new(1.5, Color32::WHITE),
+            );
             readout = match s {
                 SketchShape::Rect { w, h, .. } => Some(format!("{} × {}", fmt_mm(*w), fmt_mm(*h))),
                 SketchShape::Circle { r, .. } => Some(format!("Ø{}", fmt_mm(r * 2.0))),
@@ -2552,7 +3292,12 @@ impl App {
                     {
                         let c = edit.arc_center_pt.unwrap_or(DVec2::ZERO);
                         let a1 = (b.y - c.y).atan2(b.x - c.x).to_degrees();
-                        Some(format!("R{} · {}° → {}°", fmt_mm(r), fmt_mm(a0), fmt_mm(a1)))
+                        Some(format!(
+                            "R{} · {}° → {}°",
+                            fmt_mm(r),
+                            fmt_mm(a0),
+                            fmt_mm(a1)
+                        ))
                     } else {
                         None
                     }
@@ -2560,7 +3305,8 @@ impl App {
                 SketchShape::Path { .. } => None,
             };
         } else if edit.tool == Tool::ArcCenter {
-            if let (Some(c), Some(p)) = (edit.arc_center_pt, pointer.and_then(raw_at).map(snap_pt)) {
+            if let (Some(c), Some(p)) = (edit.arc_center_pt, pointer.and_then(raw_at).map(snap_pt))
+            {
                 if edit.arc_center_radius.is_none() {
                     let r = (p - c).length();
                     let ang = (p.y - c.y).atan2(p.x - c.x).to_degrees();
@@ -2570,7 +3316,13 @@ impl App {
         }
         if let (Some(text), Some(p)) = (readout, pointer) {
             let at = p + Vec2::new(16.0, 16.0);
-            painter.text(at, Align2::LEFT_TOP, text, FontId::proportional(13.0), Color32::from_gray(200));
+            painter.text(
+                at,
+                Align2::LEFT_TOP,
+                text,
+                FontId::proportional(13.0),
+                Color32::from_gray(200),
+            );
         }
 
         // Опорные точки привязки.
@@ -2580,14 +3332,33 @@ impl App {
         };
         let drawing = matches!(
             edit.tool,
-            Tool::Line | Tool::Bezier | Tool::Arc | Tool::ArcCenter | Tool::Rect | Tool::Circle | Tool::Select
+            Tool::Line
+                | Tool::Bezier
+                | Tool::Arc
+                | Tool::ArcCenter
+                | Tool::Rect
+                | Tool::Circle
+                | Tool::Select
         );
-        if drawing && self.snap_objects {
+        if drawing && snap_objects {
             for pos in extra_points.iter().filter_map(|q| dot_at(*q)).take(3000) {
-                painter.circle_filled(pos, 2.5, Color32::from_rgba_unmultiplied(120, 190, 255, 150));
+                painter.circle_filled(
+                    pos,
+                    2.5,
+                    Color32::from_rgba_unmultiplied(120, 190, 255, 150),
+                );
             }
-            for pos in section.vertices.iter().chain(section.midpoints.iter()).filter_map(|q| dot_at(*q)) {
-                painter.circle_filled(pos, 2.5, Color32::from_rgba_unmultiplied(145, 220, 255, 190));
+            for pos in section
+                .vertices
+                .iter()
+                .chain(section.midpoints.iter())
+                .filter_map(|q| dot_at(*q))
+            {
+                painter.circle_filled(
+                    pos,
+                    2.5,
+                    Color32::from_rgba_unmultiplied(145, 220, 255, 190),
+                );
             }
             let visible_body = body_points
                 .iter()
@@ -2596,11 +3367,19 @@ impl App {
                 .filter(|(_, p3)| !hidden(*p3))
                 .map(|(pos, _)| pos);
             for pos in visible_body {
-                painter.circle_filled(pos, 2.5, Color32::from_rgba_unmultiplied(120, 190, 255, 150));
+                painter.circle_filled(
+                    pos,
+                    2.5,
+                    Color32::from_rgba_unmultiplied(120, 190, 255, 150),
+                );
             }
-            for (q, _, _) in &own_points {
+            for (q, _, _, _) in &own_points {
                 if let Some(pos) = dot_at(*q) {
-                    painter.circle_filled(pos, 2.5, Color32::from_rgba_unmultiplied(255, 255, 255, 170));
+                    painter.circle_filled(
+                        pos,
+                        2.5,
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 170),
+                    );
                 }
             }
         }
@@ -2608,8 +3387,16 @@ impl App {
             let pale = Color32::from_rgba_unmultiplied(120, 190, 255, 170);
             for (&(_, _, _, seg), (a, b)) in sketch.ext_cache.iter().take(4000) {
                 if seg {
-                    let line: Vec<Pos2> = [*a, *b].iter().map(|q| cam.project(rect, plane.to_world(*q))).collect();
-                    painter.extend(egui::Shape::dashed_line(&line, Stroke::new(1.0, pale), 5.0, 4.0));
+                    let line: Vec<Pos2> = [*a, *b]
+                        .iter()
+                        .map(|q| cam.project(rect, plane.to_world(*q)))
+                        .collect();
+                    painter.extend(egui::Shape::dashed_line(
+                        &line,
+                        Stroke::new(1.0, pale),
+                        5.0,
+                        4.0,
+                    ));
                 } else if let Some(pos) = dot_at(*a) {
                     painter.circle_filled(pos, 3.0, pale);
                 }
@@ -2619,12 +3406,24 @@ impl App {
                     painter.circle_stroke(pos, 5.0, Stroke::new(1.5, SKETCH_COLOR));
                 }
             }
+            for (q, _) in sketch.arc_special_points() {
+                if let Some(pos) = dot_at(q) {
+                    painter.circle_filled(pos, 2.0, SKETCH_COLOR);
+                    painter.circle_stroke(pos, 5.0, Stroke::new(1.5, SKETCH_COLOR));
+                }
+            }
         }
         if let Some(pos) = dot_at(DVec2::ZERO) {
             let stroke = Stroke::new(1.5, Color32::from_rgb(255, 210, 60));
             painter.circle_stroke(pos, 6.0, stroke);
-            painter.line_segment([pos - Vec2::new(9.0, 0.0), pos + Vec2::new(9.0, 0.0)], stroke);
-            painter.line_segment([pos - Vec2::new(0.0, 9.0), pos + Vec2::new(0.0, 9.0)], stroke);
+            painter.line_segment(
+                [pos - Vec2::new(9.0, 0.0), pos + Vec2::new(9.0, 0.0)],
+                stroke,
+            );
+            painter.line_segment(
+                [pos - Vec2::new(0.0, 9.0), pos + Vec2::new(0.0, 9.0)],
+                stroke,
+            );
         }
         let show_snap = matches!(
             edit.tool,
@@ -2636,17 +3435,34 @@ impl App {
                 || edit.drag_arc.is_some()
                 || edit.vertex_drag.is_some()));
         if show_snap {
-            if let Some((q, _, kind)) = pointer.and_then(raw_at).and_then(nearest_snap) {
+            let show_exclude = if let Some((si, pi)) = edit.drag_vertex {
+                SnapExclude::Point(si, pi)
+            } else if let Some((si, seg, _)) = edit.drag_segment {
+                SnapExclude::Segment(si, seg)
+            } else if let Some(VertexDrag::Shape { si, .. }) = edit.vertex_drag {
+                SnapExclude::Shape(si)
+            } else if edit.move_last.is_some() {
+                edit.selected.map_or(SnapExclude::None, SnapExclude::Shape)
+            } else {
+                SnapExclude::None
+            };
+            if let Some((q, _, kind)) = pointer
+                .and_then(raw_at)
+                .and_then(|raw| nearest_snap_ex(raw, show_exclude))
+            {
                 let c = cam.project(rect, plane.to_world(q));
                 draw_snap_marker(painter, c, kind);
             }
         }
         let dim_pick = |p: DVec2, first: Option<DimRef>| -> Option<DimRef> {
             if matches!(first, Some(DimRef::Segment(..) | DimRef::Ext(.., true))) {
-                if let Some(pt) = sketch.pick_ref(p, 4.5 * px) {
+                if let Some(pt) = sketch.pick_ref(p, 5.5 * px) {
                     return Some(pt);
                 }
-                if let Some(line) = sketch.pick_line_ref(p, 8.5 * px).filter(|l| Some(*l) != first) {
+                if let Some(line) = sketch
+                    .pick_line_ref(p, 8.5 * px)
+                    .filter(|l| Some(*l) != first)
+                {
                     return Some(line);
                 }
             }
@@ -2656,8 +3472,14 @@ impl App {
         let mut request: Option<(Dim, Option<usize>, Pos2)> = None;
         edit.labels = labels.iter().map(|l| (l.rect, l.index)).collect();
         if resp.clicked() {
-            if let Some(l) = pointer.and_then(|p| labels.iter().find(|l| l.rect.expand(4.0).contains(p))) {
-                request = Some((l.dim, Some(l.index), l.rect.left_top() - Vec2::new(8.0, 6.0)));
+            if let Some(l) =
+                pointer.and_then(|p| labels.iter().find(|l| l.rect.expand(4.0).contains(p)))
+            {
+                request = Some((
+                    l.dim,
+                    Some(l.index),
+                    l.rect.left_top() - Vec2::new(8.0, 6.0),
+                ));
                 edit.dim_first = None;
             }
         }
@@ -2666,7 +3488,9 @@ impl App {
             let cursor = pointer.and_then(raw_at);
             if let (Dim::Distance(a, b, _), Some(p)) = (dim, cursor) {
                 if sketch.dim_has_modes(&dim) {
-                    if let Some((from, to)) = sketch.dim_span(&Dim::Distance(a, b, DimMode::Aligned)) {
+                    if let Some((from, to)) =
+                        sketch.dim_span(&Dim::Distance(a, b, DimMode::Aligned))
+                    {
                         dim = Dim::Distance(a, b, placing_mode(from, to, p));
                         edit.placing = Some(dim);
                     }
@@ -2674,7 +3498,10 @@ impl App {
             }
             if resp.clicked() && request.is_none() {
                 let hit = cursor.and_then(|p| dim_pick(p, edit.dim_first));
-                let pairs = edit.dim_first.zip(hit).is_some_and(|(f, h)| f != h && sketch.pair_dim(f, h).is_some());
+                let pairs = edit
+                    .dim_first
+                    .zip(hit)
+                    .is_some_and(|(f, h)| f != h && sketch.pair_dim(f, h).is_some());
                 if !pairs {
                     let pos = pointer.unwrap_or(rect.center()) + Vec2::new(14.0, 14.0);
                     request = Some((dim, None, pos));
@@ -2685,8 +3512,14 @@ impl App {
             }
         }
         if dim_tool && resp.clicked() && request.is_none() {
-            let hit = pointer.and_then(raw_at).and_then(|p| dim_pick(p, edit.dim_first));
-            let pair = edit.dim_first.zip(hit).filter(|(a, b)| a != b).and_then(|(a, b)| sketch.pair_dim(a, b));
+            let hit = pointer
+                .and_then(raw_at)
+                .and_then(|p| dim_pick(p, edit.dim_first));
+            let pair = edit
+                .dim_first
+                .zip(hit)
+                .filter(|(a, b)| a != b)
+                .and_then(|(a, b)| sketch.pair_dim(a, b));
             edit.dim_first = None;
             edit.placing = None;
             self.dim_edit = None;
@@ -2716,7 +3549,14 @@ impl App {
             }
         }
         if let Some((dim, stored, pos)) = request {
-            self.dim_edit = Some(DimEdit { dim, stored, text: String::new(), pos, focus: true, place: req_place });
+            self.dim_edit = Some(DimEdit {
+                dim,
+                stored,
+                text: String::new(),
+                pos,
+                focus: true,
+                place: req_place,
+            });
         }
 
         let to_screen = |p: DVec2| cam.project(rect, plane.to_world(p));
@@ -2729,7 +3569,10 @@ impl App {
             }
         };
         if dim_tool {
-            let hover_hit = resp.hover_pos().and_then(raw_at).and_then(|p| dim_pick(p, edit.dim_first));
+            let hover_hit = resp
+                .hover_pos()
+                .and_then(raw_at)
+                .and_then(|p| dim_pick(p, edit.dim_first));
             if let Some(r) = hover_hit {
                 mark(r, Stroke::new(3.0, Color32::WHITE));
             }
@@ -2750,7 +3593,17 @@ impl App {
                     }
                 }
                 if let Some(p) = pointer.and_then(raw_at) {
-                    draw_dim(painter, &cam, rect, &plane, sketch, &dim, Some(p), usize::MAX, &mut Vec::new());
+                    draw_dim(
+                        painter,
+                        &cam,
+                        rect,
+                        &plane,
+                        sketch,
+                        &dim,
+                        Some(p),
+                        usize::MAX,
+                        &mut Vec::new(),
+                    );
                 }
             }
         }
@@ -2764,7 +3617,17 @@ impl App {
                 }
             }
             if de.stored.is_none() {
-                draw_dim(painter, &cam, rect, &plane, sketch, &de.dim, de.place, usize::MAX, &mut Vec::new());
+                draw_dim(
+                    painter,
+                    &cam,
+                    rect,
+                    &plane,
+                    sketch,
+                    &de.dim,
+                    de.place,
+                    usize::MAX,
+                    &mut Vec::new(),
+                );
             }
         }
         if !sketch.conflict_dims.is_empty() || !sketch.conflict_rels.is_empty() {
@@ -2777,7 +3640,12 @@ impl App {
             let pos = rect.left_bottom() + Vec2::new(14.0, -34.0);
             let r = Rect::from_min_size(pos, galley.size()).expand2(Vec2::new(6.0, 3.0));
             painter.rect_filled(r, 4.0, Color32::from_rgba_unmultiplied(45, 18, 18, 225));
-            painter.rect_stroke(r, 4.0, Stroke::new(1.0, ERROR_COLOR), egui::StrokeKind::Middle);
+            painter.rect_stroke(
+                r,
+                4.0,
+                Stroke::new(1.0, ERROR_COLOR),
+                egui::StrokeKind::Middle,
+            );
             painter.galley(pos, galley, ERROR_COLOR);
         }
         if let Some(cut) = extrude_from_sketch {
@@ -2804,22 +3672,27 @@ impl App {
             Dim::Distance(a, b, _) => (Some((a, b)), "мм"),
             Dim::Angle(a, b) => (Some((a, b)), "°"),
         };
-        let relations = pair.map(|(a, b)| sketch.all_relations(a, b)).unwrap_or_default();
+        let relations = pair
+            .map(|(a, b)| sketch.all_relations(a, b))
+            .unwrap_or_default();
         let stored = de.stored.filter(|i| *i < sketch.dims.len());
         let mut driven = sketch.is_driven(&de.dim);
         let mut driven_toggled = None;
         let alt_angle_dim = sketch.toggle_angle_dim(&de.dim);
         let mut switched_mode = false;
         let (mut relation, mut remove) = (None, false);
-        let area = egui::Area::new(egui::Id::unique("dim_edit")).fixed_pos(de.pos).order(egui::Order::Foreground).show(
-            ui.ctx(),
-            |ui| {
+        let area = egui::Area::new(egui::Id::unique("dim_edit"))
+            .fixed_pos(de.pos)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style())
                     .show(ui, |ui| {
                         let field = ui
                             .horizontal(|ui| {
                                 let r = ui.add(
-                                    egui::TextEdit::singleline(&mut de.text).hint_text(hint).desired_width(70.0),
+                                    egui::TextEdit::singleline(&mut de.text)
+                                        .hint_text(hint)
+                                        .desired_width(70.0),
                                 );
                                 ui.weak(unit);
                                 if let (true, Dim::Distance(_, _, mode)) = (modes, &mut de.dim) {
@@ -2850,13 +3723,15 @@ impl App {
                             .inner;
                         if stored.is_some() {
                             ui.horizontal(|ui| {
-                                if ui.checkbox(&mut driven, "Справочный (в скобках)").changed() {
+                                if ui.checkbox(&mut driven, "Справочный (в скобках)").changed()
+                                {
                                     driven_toggled = Some(driven);
                                 }
                                 remove = ui.button("Удалить размер").clicked();
                             });
                         } else {
-                            if ui.checkbox(&mut driven, "Справочный (в скобках)").changed() {
+                            if ui.checkbox(&mut driven, "Справочный (в скобках)").changed()
+                            {
                                 driven_toggled = Some(driven);
                             }
                             ui.weak("Enter — поставить размер · Esc — отмена");
@@ -2873,16 +3748,23 @@ impl App {
                         field
                     })
                     .inner
-            },
-        );
+            });
         let field = area.inner;
-        let inside = ui.ctx().pointer_latest_pos().is_some_and(|p| area.response.rect.contains(p));
+        let inside = ui
+            .ctx()
+            .pointer_latest_pos()
+            .is_some_and(|p| area.response.rect.contains(p));
         let (mut apply, mut close) = (false, relation.is_some() || remove);
         if de.focus || switched_mode {
             field.request_focus();
             de.focus = false;
         } else if field.lost_focus() {
-            let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+            let (enter, esc) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
             apply = enter;
             close |= enter || esc || !inside;
             de.focus = !close;
@@ -2890,7 +3772,10 @@ impl App {
         let mut dim = de.dim;
         let place = de.place;
         let text = de.text.trim().replace(',', ".");
-        let sketch = self.sketch.as_ref().and_then(|e| self.part.sketch_mut(e.id));
+        let sketch = self
+            .sketch
+            .as_ref()
+            .and_then(|e| self.part.sketch_mut(e.id));
         let mut result = None;
         if let Some(sketch) = sketch {
             if remove {
@@ -2955,8 +3840,128 @@ impl App {
     }
 }
 
+/// Автоматическая привязка `Coincident` для точки фигуры при рисовании.
+fn bind_sketch_point(sketch: &mut Sketch, shape_idx: usize, pt_idx: usize, target: Option<Pick>) {
+    let Some(pk) = target else { return };
+    let self_pick = match sketch.shapes.get(shape_idx) {
+        Some(SketchShape::Circle { .. }) => Pick::Ref(DimRef::Circle(shape_idx)),
+        _ => Pick::Ref(DimRef::Point(shape_idx, pt_idx)),
+    };
+    if pk == self_pick {
+        return;
+    }
+    if let Pick::Ref(DimRef::Point(ts, _)) = pk {
+        if ts == shape_idx {
+            return;
+        }
+    }
+    if let Pick::Ref(DimRef::Segment(ts, seg)) = pk {
+        if ts == shape_idx {
+            let n = sketch.shapes.get(shape_idx).map_or(0, |s| s.points().len());
+            if seg == pt_idx || (n > 0 && (seg + 1) % n == pt_idx) {
+                return;
+            }
+        }
+    }
+    let _ = sketch.align(pk, self_pick, Relation::Coincident);
+}
+
+/// Добавляет независимый 2-точечный отрезок в цепочке `Tool::Line`, связывая его концы через `Coincident`.
+fn push_line_segment(sketch: &mut Sketch, edit: &mut SketchEdit, p: DVec2, snap_pk: Option<Pick>) {
+    let Some(mut lc) = edit.line_chain else {
+        edit.line_chain = Some(LineChain {
+            tip: p,
+            tip_pick: snap_pk,
+            origin: p,
+            origin_pick: snap_pk,
+        });
+        edit.line_segments.clear();
+        return;
+    };
+    if (p - lc.tip).length() <= MIN_SIZE {
+        return;
+    }
+    let closing = edit.line_segments.len() >= 2 && (p - lc.origin).length() < 1e-9;
+    let ci = sketch.shapes.len();
+    sketch.shapes.push(SketchShape::Path {
+        points: vec![
+            PathPoint {
+                id: 0,
+                x: lc.tip.x,
+                y: lc.tip.y,
+                bulge: 0.0,
+                construction: edit.construction_mode,
+                ..Default::default()
+            },
+            PathPoint {
+                id: 0,
+                x: p.x,
+                y: p.y,
+                bulge: 0.0,
+                construction: edit.construction_mode,
+                ..Default::default()
+            },
+        ],
+        closed: false,
+    });
+    bind_sketch_point(sketch, ci, 0, lc.tip_pick);
+    let end_pick = if closing {
+        snap_pk.or(lc.origin_pick)
+    } else {
+        snap_pk
+    };
+    bind_sketch_point(sketch, ci, 1, end_pick);
+    if edit.line_segments.is_empty() && lc.origin_pick.is_none() {
+        lc.origin_pick = Some(Pick::Ref(DimRef::Point(ci, 0)));
+    }
+    edit.line_segments.push(ci);
+    edit.selected = Some(ci);
+    if closing {
+        edit.stop_chain();
+    } else {
+        lc.tip = p;
+        lc.tip_pick = Some(Pick::Ref(DimRef::Point(ci, 1)));
+        edit.line_chain = Some(lc);
+    }
+}
+
+/// Удаляет только последний отрезок текущей цепочки `Tool::Line`, возвращая курсор к предыдущей точке.
+fn pop_last_line_segment(sketch: &mut Sketch, edit: &mut SketchEdit) {
+    let Some(mut lc) = edit.line_chain else {
+        return;
+    };
+    let Some(last_ci) = edit.line_segments.pop() else {
+        edit.stop_chain();
+        return;
+    };
+    sketch.remove_shape(last_ci);
+    for s in &mut edit.line_segments {
+        *s -= usize::from(*s > last_ci);
+    }
+    if let Some(&prev_ci) = edit.line_segments.last() {
+        if let Some(prev_end) = sketch
+            .shapes
+            .get(prev_ci)
+            .and_then(|s| s.points().get(1).copied())
+        {
+            lc.tip = prev_end;
+        }
+        lc.tip_pick = Some(Pick::Ref(DimRef::Point(prev_ci, 1)));
+        edit.selected = Some(prev_ci);
+    } else {
+        lc.tip = lc.origin;
+        lc.tip_pick = lc.origin_pick;
+        edit.selected = None;
+    }
+    edit.line_chain = Some(lc);
+}
+
 /// Параметры фигур эскиза в панели свойств. Возвращает (изменено, удалена фигура).
-pub(super) fn shapes_ui(ui: &mut egui::Ui, sketch: &mut Sketch, selected: Option<usize>) -> (bool, bool) {
+pub(super) fn shapes_ui(
+    ui: &mut egui::Ui,
+    sketch: &mut Sketch,
+    selected: Option<usize>,
+) -> (bool, bool) {
     let mut changed = false;
     let mut changed_shape = None;
     let mut remove = None;
@@ -2974,6 +3979,16 @@ pub(super) fn shapes_ui(ui: &mut egui::Ui, sketch: &mut Sketch, selected: Option
                     SketchShape::Rect { .. } => "Прямоугольник",
                     SketchShape::Circle { .. } => "Окружность",
                     SketchShape::Path { closed: true, .. } => "Контур",
+                    SketchShape::Path {
+                        points,
+                        closed: false,
+                    } if points.len() == 2
+                        && points[0].bulge == 0.0
+                        && !points[0].has_handles()
+                        && !points[1].has_handles() =>
+                    {
+                        "Отрезок"
+                    }
                     SketchShape::Path { closed: false, .. } => "Контур (не замкнут)",
                 };
                 if selected == Some(i) {
@@ -2983,7 +3998,11 @@ pub(super) fn shapes_ui(ui: &mut egui::Ui, sketch: &mut Sketch, selected: Option
                 }
                 if ui
                     .small_button(if shape_locked { "🔓" } else { "🔒" })
-                    .on_hover_text(if shape_locked { "Снять замок с фигуры" } else { "Зафиксировать фигуру (замок)" })
+                    .on_hover_text(if shape_locked {
+                        "Снять замок с фигуры"
+                    } else {
+                        "Зафиксировать фигуру (замок)"
+                    })
                     .clicked()
                 {
                     toggle_shape_lock = true;
@@ -2993,15 +4012,20 @@ pub(super) fn shapes_ui(ui: &mut egui::Ui, sketch: &mut Sketch, selected: Option
                 }
             });
             egui::Grid::new(("shape", i)).num_columns(2).show(ui, |ui| {
-                let mut row = |ui: &mut egui::Ui, label: &str, v: &mut f64, min: f64, enabled: bool| {
-                    ui.label(label);
-                    let drag = drag_value(v).speed(0.25).range(min..=1.0e5).max_decimals(1).suffix(" мм");
-                    if ui.add_enabled(enabled, drag).changed() {
-                        changed = true;
-                        changed_shape = Some(i);
-                    }
-                    ui.end_row();
-                };
+                let mut row =
+                    |ui: &mut egui::Ui, label: &str, v: &mut f64, min: f64, enabled: bool| {
+                        ui.label(label);
+                        let drag = drag_value(v)
+                            .speed(0.25)
+                            .range(min..=1.0e5)
+                            .max_decimals(1)
+                            .suffix(" мм");
+                        if ui.add_enabled(enabled, drag).changed() {
+                            changed = true;
+                            changed_shape = Some(i);
+                        }
+                        ui.end_row();
+                    };
                 match shape {
                     SketchShape::Rect { x, y, w, h } => {
                         row(ui, "Ширина", w, MIN_SIZE, !shape_locked);
@@ -3019,19 +4043,31 @@ pub(super) fn shapes_ui(ui: &mut egui::Ui, sketch: &mut Sketch, selected: Option
                     SketchShape::Path { points, .. } => {
                         for (pi, p) in points.iter_mut().enumerate() {
                             ui.horizontal(|ui| {
-                                if ui.small_button("🔒").on_hover_text("Переключить замочек вершины").clicked() {
+                                if ui
+                                    .small_button("🔒")
+                                    .on_hover_text("Переключить замочек вершины")
+                                    .clicked()
+                                {
                                     lock_toggle_point = Some(pi);
                                 }
                                 ui.label(format!("Точка {} — X", pi + 1));
                             });
-                            let drag_x = drag_value(&mut p.x).speed(0.25).range(-1.0e5..=1.0e5).max_decimals(1).suffix(" мм");
+                            let drag_x = drag_value(&mut p.x)
+                                .speed(0.25)
+                                .range(-1.0e5..=1.0e5)
+                                .max_decimals(1)
+                                .suffix(" мм");
                             if ui.add_enabled(!shape_locked, drag_x).changed() {
                                 changed = true;
                                 changed_shape = Some(i);
                             }
                             ui.end_row();
                             ui.label(format!("Точка {} — Y", pi + 1));
-                            let drag_y = drag_value(&mut p.y).speed(0.25).range(-1.0e5..=1.0e5).max_decimals(1).suffix(" мм");
+                            let drag_y = drag_value(&mut p.y)
+                                .speed(0.25)
+                                .range(-1.0e5..=1.0e5)
+                                .max_decimals(1)
+                                .suffix(" мм");
                             if ui.add_enabled(!shape_locked, drag_y).changed() {
                                 changed = true;
                                 changed_shape = Some(i);
@@ -3074,11 +4110,19 @@ pub(super) fn shapes_ui(ui: &mut egui::Ui, sketch: &mut Sketch, selected: Option
 fn arrow(painter: &Painter, tip: Pos2, dir: Vec2, color: Color32) {
     let back = tip - dir * 9.0;
     let side = Vec2::new(-dir.y, dir.x) * 3.2;
-    painter.add(egui::Shape::convex_polygon(vec![tip, back + side, back - side], color, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, back + side, back - side],
+        color,
+        Stroke::NONE,
+    ));
 }
 
 fn unit(v: Vec2, fallback: Vec2) -> Vec2 {
-    if v.length() > 1e-3 { v.normalized() } else { fallback }
+    if v.length() > 1e-3 {
+        v.normalized()
+    } else {
+        fallback
+    }
 }
 
 /// Рисует размер, как в SolidWorks: выносные линии, размерная линия со стрелками там, куда её поставил
@@ -3095,7 +4139,9 @@ fn draw_dim(
     index: usize,
     labels: &mut Vec<DimLabel>,
 ) {
-    let Some(value) = sketch.dim_value(dim) else { return };
+    let Some(value) = sketch.dim_value(dim) else {
+        return;
+    };
     let to_screen = |p: DVec2| cam.project(rect, plane.to_world(p));
     let px = 1.0 / cam.scale;
     let is_driven = sketch.is_driven(dim);
@@ -3146,8 +4192,14 @@ fn draw_dim(
     let side = |dir: DVec2| DVec2::new(-dir.y, dir.x) * 20.0 * px;
     let (pos, text) = match *dim {
         Dim::Distance(a, b, mode) => {
-            let (Some(pa), Some(pb)) = (anchor(a), anchor(b)) else { return };
-            let fallback = if mode == DimMode::Vertical { DVec2::Y } else { DVec2::X };
+            let (Some(pa), Some(pb)) = (anchor(a), anchor(b)) else {
+                return;
+            };
+            let fallback = if mode == DimMode::Vertical {
+                DVec2::Y
+            } else {
+                DVec2::X
+            };
             let dir = sketch
                 .dim_span(dim)
                 .map(|(from, to)| to - from)
@@ -3198,9 +4250,17 @@ fn draw_dim(
                 }
                 let v = a0 + d1 * ((b0 - a0).perp_dot(d2) / cross);
                 let db = d2.normalize();
-                let bisector = ((a0 + a1) * 0.5 - v).normalize_or_zero() + ((b0 + b1) * 0.5 - v).normalize_or_zero();
-                let guess = if bisector.length() > 1e-9 { bisector.normalize() } else { da };
-                let u = place.map(|p| p - v).filter(|d| d.length() > 1e-9).map_or(guess, |d| d.normalize());
+                let bisector = ((a0 + a1) * 0.5 - v).normalize_or_zero()
+                    + ((b0 + b1) * 0.5 - v).normalize_or_zero();
+                let guess = if bisector.length() > 1e-9 {
+                    bisector.normalize()
+                } else {
+                    da
+                };
+                let u = place
+                    .map(|p| p - v)
+                    .filter(|d| d.length() > 1e-9)
+                    .map_or(guess, |d| d.normalize());
                 let wanted = value.to_radians();
                 let pairs: Vec<(DVec2, DVec2)> = [(da, db), (-da, -db), (da, -db), (-da, db)]
                     .into_iter()
@@ -3243,14 +4303,21 @@ fn draw_dim(
             let o = sketch.ref_outline(r);
             if o.len() == 2 {
                 let (a, b) = (o[0], o[1]);
-                let dir = if (b - a).length() > 1e-9 { (b - a).normalize() } else { DVec2::X };
+                let dir = if (b - a).length() > 1e-9 {
+                    (b - a).normalize()
+                } else {
+                    DVec2::X
+                };
                 let at = place.unwrap_or_else(|| (a + b) * 0.5 + side(dir));
                 (linear(a, b, dir, at), fmt_mm(value))
             } else if o.len() > 2 {
                 let centroid = o.iter().fold(DVec2::ZERO, |sum, p| sum + *p) / o.len() as f64;
                 let is_circle = matches!(r, DimRef::Circle(_));
                 let tip = match place {
-                    Some(at) => *o.iter().min_by(|x, y| (**x - at).length().total_cmp(&(**y - at).length())).unwrap(),
+                    Some(at) => *o
+                        .iter()
+                        .min_by(|x, y| (**x - at).length().total_cmp(&(**y - at).length()))
+                        .unwrap(),
                     None => o[if is_circle { o.len() / 8 } else { o.len() / 2 }],
                 };
                 let outward = (tip - centroid).try_normalize().unwrap_or(DVec2::X);
@@ -3275,7 +4342,138 @@ fn draw_dim(
     };
     let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), text_color);
     let r = Align2::CENTER_CENTER.anchor_size(pos, galley.size());
-    painter.rect_filled(r.expand2(Vec2::new(4.0, 2.0)), 3.0, Color32::from_rgba_unmultiplied(20, 24, 32, 230));
+    painter.rect_filled(
+        r.expand2(Vec2::new(4.0, 2.0)),
+        3.0,
+        Color32::from_rgba_unmultiplied(20, 24, 32, 230),
+    );
     painter.galley(r.min, galley, text_color);
-    labels.push(DimLabel { rect: r, dim: *dim, index });
+    labels.push(DimLabel {
+        rect: r,
+        dim: *dim,
+        index,
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Plane;
+
+    #[test]
+    fn sequential_line_segments_are_independent_and_delete_individually() {
+        let mut sketch = Sketch::new(Plane::TOP, Vec::new());
+        let mut edit = SketchEdit::new(1);
+
+        // Рисуем подряд 4 точки -> 3 независимых отрезка: (0,0)-(10,0), (10,0)-(10,8), (10,8)-(0,8).
+        for pt in [
+            DVec2::new(0.0, 0.0),
+            DVec2::new(10.0, 0.0),
+            DVec2::new(10.0, 8.0),
+            DVec2::new(0.0, 8.0),
+        ] {
+            push_line_segment(&mut sketch, &mut edit, pt, None);
+        }
+        assert_eq!(
+            sketch.shapes.len(),
+            3,
+            "каждый отрезок должен быть отдельной фигурой"
+        );
+        assert!(sketch
+            .shapes
+            .iter()
+            .all(|s| !s.is_closed() && s.points().len() == 2));
+        assert_eq!(edit.selected, Some(2));
+        assert_eq!(
+            sketch
+                .relations
+                .iter()
+                .filter(|r| r.kind == Relation::Coincident)
+                .count(),
+            2
+        );
+
+        // Удаляем последний отрезок через pop_last_line_segment — первые два остаются, курсор возвращается в (10, 8).
+        pop_last_line_segment(&mut sketch, &mut edit);
+        assert_eq!(sketch.shapes.len(), 2);
+        assert_eq!(edit.selected, Some(1));
+        assert_eq!(edit.line_chain.unwrap().tip, DVec2::new(10.0, 8.0));
+
+        // Дорисовываем 3-й и 4-й замыкающий отрезок в (0, 0): цепочка замыкается и сбрасывается.
+        push_line_segment(&mut sketch, &mut edit, DVec2::new(0.0, 8.0), None);
+        push_line_segment(&mut sketch, &mut edit, DVec2::new(0.0, 0.0), None);
+        assert!(edit.line_chain.is_none());
+        assert_eq!(sketch.shapes.len(), 4);
+        assert_eq!(
+            sketch.extract_regions().len(),
+            1,
+            "4 независимых отрезка образуют замкнутую область"
+        );
+
+        // Удаление одного выбранного отрезка убирает только его, не затрагивая остальные 3.
+        sketch.remove_shape(1);
+        assert_eq!(sketch.shapes.len(), 3);
+        assert!(sketch.extract_regions().is_empty());
+    }
+
+    #[test]
+    fn nearby_points_bind_coincident_and_narrow_sketch_uses_02_grid() {
+        // 1. При постановке нового отрезка рядом с концом существующего (через Pick) ставится Coincident и контур замыкается.
+        let mut sketch = Sketch::new(Plane::TOP, Vec::new());
+        let mut edit = SketchEdit::new(1);
+        push_line_segment(&mut sketch, &mut edit, DVec2::new(0.0, 0.0), None);
+        push_line_segment(&mut sketch, &mut edit, DVec2::new(5.0, 0.0), None);
+        push_line_segment(&mut sketch, &mut edit, DVec2::new(5.0, 5.0), None);
+        edit.stop_chain();
+
+        // Рисуем с задержкой новый отрезок от вершины второго, перетаскиваем/привязываем к началу первого:
+        push_line_segment(
+            &mut sketch,
+            &mut edit,
+            DVec2::new(5.0, 5.0),
+            Some(Pick::Ref(DimRef::Point(1, 1))),
+        );
+        push_line_segment(
+            &mut sketch,
+            &mut edit,
+            DVec2::new(0.0, 0.0),
+            Some(Pick::Ref(DimRef::Point(0, 0))),
+        );
+        assert_eq!(sketch.shapes.len(), 3);
+        assert!(sketch
+            .relations
+            .iter()
+            .any(|r| r.kind == Relation::Coincident
+                && r.a == DimRef::Point(0, 0)
+                && r.b == DimRef::Point(2, 1)));
+        assert_eq!(
+            sketch.extract_regions().len(),
+            1,
+            "сцепленные отрезки должны образовывать замкнутую область"
+        );
+
+        // Перетаскивание свободной точки на соседнюю и сцепление через bind_sketch_point держит их вместе при решении.
+        let mut sk2 = Sketch::new(Plane::TOP, Vec::new());
+        sk2.shapes.push(SketchShape::Path {
+            points: vec![
+                PathPoint::new(DVec2::ZERO),
+                PathPoint::new(DVec2::new(4.0, 0.0)),
+            ],
+            closed: false,
+        });
+        sk2.shapes.push(SketchShape::Path {
+            points: vec![
+                PathPoint::new(DVec2::new(4.05, 0.02)),
+                PathPoint::new(DVec2::new(8.0, 2.0)),
+            ],
+            closed: false,
+        });
+        bind_sketch_point(&mut sk2, 1, 0, Some(Pick::Ref(DimRef::Point(0, 1))));
+        assert!((sk2.shapes[1].points()[0] - DVec2::new(4.0, 0.0)).length() < 1e-9);
+
+        // 2. Шаг сетки и привязки: при ширине < 10 мм шаг 1 мм заменяется на 0.2 мм.
+        assert!((crate::app::viewport::grid_step_for_width(1.0, Some(9.5)) - 0.2).abs() < 1e-9);
+        assert!((crate::app::viewport::grid_step_for_width(1.0, Some(10.0)) - 1.0).abs() < 1e-9);
+        assert!((crate::app::viewport::grid_step_for_width(0.5, Some(5.0)) - 0.5).abs() < 1e-9);
+    }
 }

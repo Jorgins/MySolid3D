@@ -2,7 +2,8 @@
 //! Поддерживает пересекающиеся отрезки, дуги, прямоугольники и окружности, а также вложенные «кольца» и «острова».
 
 use super::shape::{
-    arc_center, arc_radius, bulge_through, cubic_points, is_bezier_seg, point_in_polygon, Plane, SketchShape, MIN_SIZE,
+    arc_center, arc_radius, bulge_through, cubic_points, is_bezier_seg, point_in_polygon, Plane,
+    SketchShape, MIN_SIZE,
 };
 use super::Sketch;
 use glam::DVec2;
@@ -16,8 +17,16 @@ const PARAM_EPS: f64 = 1e-6;
 #[derive(Clone, Debug)]
 pub enum RegionSeg {
     Line(DVec2, DVec2),
-    Arc { center: DVec2, r: f64, a0: f64, sweep: f64 },
-    Circle { center: DVec2, r: f64 },
+    Arc {
+        center: DVec2,
+        r: f64,
+        a0: f64,
+        sweep: f64,
+    },
+    Circle {
+        center: DVec2,
+        r: f64,
+    },
 }
 
 /// Замкнутая элементарная область эскиза.
@@ -67,7 +76,12 @@ impl SketchRegion {
                         edges.push(Edge::segment(plane.to_world(a), plane.to_world(b)));
                     }
                 }
-                RegionSeg::Arc { center, r, a0, sweep } => {
+                RegionSeg::Arc {
+                    center,
+                    r,
+                    a0,
+                    sweep,
+                } => {
                     // Дугу длиннее 180° делим пополам для устойчивости `Edge::arc`.
                     let parts = if sweep.abs() > PI * 0.95 { 2 } else { 1 };
                     let step = sweep / parts as f64;
@@ -79,7 +93,11 @@ impl SketchRegion {
                         let pm = center + DVec2::new(sm.cos(), sm.sin()) * r;
                         let p1 = center + DVec2::new(s1.cos(), s1.sin()) * r;
                         if (p1 - p0).length() >= 1e-6 {
-                            edges.push(Edge::arc(plane.to_world(p0), plane.to_world(pm), plane.to_world(p1)));
+                            edges.push(Edge::arc(
+                                plane.to_world(p0),
+                                plane.to_world(pm),
+                                plane.to_world(p1),
+                            ));
                         }
                     }
                 }
@@ -98,7 +116,9 @@ impl SketchRegion {
         }
         Ok(Wire::from_unordered_edges(
             edges.iter(),
-            EdgeConnection::Fuzzy { tolerance: WELD_EPS * 5.0 },
+            EdgeConnection::Fuzzy {
+                tolerance: WELD_EPS * 5.0,
+            },
         ))
     }
 }
@@ -106,8 +126,16 @@ impl SketchRegion {
 #[derive(Clone, Debug)]
 enum Prim {
     Line(DVec2, DVec2),
-    Arc { center: DVec2, r: f64, a0: f64, sweep: f64 },
-    Circle { center: DVec2, r: f64 },
+    Arc {
+        center: DVec2,
+        r: f64,
+        a0: f64,
+        sweep: f64,
+    },
+    Circle {
+        center: DVec2,
+        r: f64,
+    },
 }
 
 fn norm_angle(mut a: f64) -> f64 {
@@ -251,12 +279,21 @@ fn seg_to_poly(segs: &[RegionSeg]) -> Vec<DVec2> {
                 }
                 pts.push(b);
             }
-            RegionSeg::Arc { center, r, a0, sweep } => {
+            RegionSeg::Arc {
+                center,
+                r,
+                a0,
+                sweep,
+            } => {
                 let steps = ((sweep.abs() / (TAU / 48.0)).ceil() as usize).max(2);
                 for k in 0..=steps {
                     let ang = a0 + sweep * k as f64 / steps as f64;
                     let q = center + DVec2::new(ang.cos(), ang.sin()) * r;
-                    if k == 0 && pts.last().is_some_and(|p: &DVec2| (*p - q).length() <= 1e-6) {
+                    if k == 0
+                        && pts
+                            .last()
+                            .is_some_and(|p: &DVec2| (*p - q).length() <= 1e-6)
+                    {
                         continue;
                     }
                     pts.push(q);
@@ -373,7 +410,10 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
             }
             SketchShape::Circle { cx, cy, r } => {
                 if *r >= MIN_SIZE {
-                    prims.push(Prim::Circle { center: DVec2::new(*cx, *cy), r: *r });
+                    prims.push(Prim::Circle {
+                        center: DVec2::new(*cx, *cy),
+                        r: *r,
+                    });
                 }
             }
             SketchShape::Path { points, closed } => {
@@ -410,7 +450,12 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                         let r = arc_radius(a, b, bulge);
                         let a0 = (a.y - center.y).atan2(a.x - center.x);
                         let sweep = 4.0 * bulge.atan();
-                        prims.push(Prim::Arc { center, r, a0, sweep });
+                        prims.push(Prim::Arc {
+                            center,
+                            r,
+                            a0,
+                            sweep,
+                        });
                     }
                 }
             }
@@ -453,7 +498,15 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                         splits[i].push(ang);
                     }
                 }
-                (Prim::Line(a, b), Prim::Arc { center, r, a0, sweep }) => {
+                (
+                    Prim::Line(a, b),
+                    Prim::Arc {
+                        center,
+                        r,
+                        a0,
+                        sweep,
+                    },
+                ) => {
                     for (t, pt) in line_circle_points(*a, *b, *center, *r) {
                         let ang = (pt.y - center.y).atan2(pt.x - center.x);
                         if let Some(s) = angle_in_arc(ang, *a0, *sweep) {
@@ -462,7 +515,15 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                         }
                     }
                 }
-                (Prim::Arc { center, r, a0, sweep }, Prim::Line(a, b)) => {
+                (
+                    Prim::Arc {
+                        center,
+                        r,
+                        a0,
+                        sweep,
+                    },
+                    Prim::Line(a, b),
+                ) => {
                     for (t, pt) in line_circle_points(*a, *b, *center, *r) {
                         let ang = (pt.y - center.y).atan2(pt.x - center.x);
                         if let Some(s) = angle_in_arc(ang, *a0, *sweep) {
@@ -477,7 +538,15 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                         splits[j].push((pt.y - c2.y).atan2(pt.x - c2.x).rem_euclid(TAU));
                     }
                 }
-                (Prim::Circle { center: c1, r: r1 }, Prim::Arc { center: c2, r: r2, a0, sweep }) => {
+                (
+                    Prim::Circle { center: c1, r: r1 },
+                    Prim::Arc {
+                        center: c2,
+                        r: r2,
+                        a0,
+                        sweep,
+                    },
+                ) => {
                     for pt in circle_circle_points(*c1, *r1, *c2, *r2) {
                         let ang2 = (pt.y - c2.y).atan2(pt.x - c2.x);
                         if let Some(s) = angle_in_arc(ang2, *a0, *sweep) {
@@ -486,7 +555,15 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                         }
                     }
                 }
-                (Prim::Arc { center: c2, r: r2, a0, sweep }, Prim::Circle { center: c1, r: r1 }) => {
+                (
+                    Prim::Arc {
+                        center: c2,
+                        r: r2,
+                        a0,
+                        sweep,
+                    },
+                    Prim::Circle { center: c1, r: r1 },
+                ) => {
                     for pt in circle_circle_points(*c1, *r1, *c2, *r2) {
                         let ang2 = (pt.y - c2.y).atan2(pt.x - c2.x);
                         if let Some(s) = angle_in_arc(ang2, *a0, *sweep) {
@@ -496,13 +573,25 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                     }
                 }
                 (
-                    Prim::Arc { center: c1, r: r1, a0: a1, sweep: sw1 },
-                    Prim::Arc { center: c2, r: r2, a0: a2, sweep: sw2 },
+                    Prim::Arc {
+                        center: c1,
+                        r: r1,
+                        a0: a1,
+                        sweep: sw1,
+                    },
+                    Prim::Arc {
+                        center: c2,
+                        r: r2,
+                        a0: a2,
+                        sweep: sw2,
+                    },
                 ) => {
                     for pt in circle_circle_points(*c1, *r1, *c2, *r2) {
                         let ang1 = (pt.y - c1.y).atan2(pt.x - c1.x);
                         let ang2 = (pt.y - c2.y).atan2(pt.x - c2.x);
-                        if let (Some(t1), Some(t2)) = (angle_in_arc(ang1, *a1, *sw1), angle_in_arc(ang2, *a2, *sw2)) {
+                        if let (Some(t1), Some(t2)) =
+                            (angle_in_arc(ang1, *a1, *sw1), angle_in_arc(ang2, *a2, *sw2))
+                        {
                             splits[i].push(t1);
                             splits[j].push(t2);
                         }
@@ -539,12 +628,22 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                     }
                 }
             }
-            Prim::Arc { center, r, a0, sweep } => {
+            Prim::Arc {
+                center,
+                r,
+                a0,
+                sweep,
+            } => {
                 for w in ts.windows(2) {
                     let s0 = a0 + sweep * w[0];
                     let ds = sweep * (w[1] - w[0]);
                     if (ds.abs() * r) > WELD_EPS {
-                        pieces.push(RegionSeg::Arc { center, r, a0: s0, sweep: ds });
+                        pieces.push(RegionSeg::Arc {
+                            center,
+                            r,
+                            a0: s0,
+                            sweep: ds,
+                        });
                     }
                 }
             }
@@ -569,7 +668,12 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                         let a1 = if k + 1 < m { ts[k + 1] } else { ts[0] + TAU };
                         let ds = a1 - a0;
                         if ds * r > WELD_EPS {
-                            pieces.push(RegionSeg::Arc { center, r, a0, sweep: ds });
+                            pieces.push(RegionSeg::Arc {
+                                center,
+                                r,
+                                a0,
+                                sweep: ds,
+                            });
                         }
                     }
                 }
@@ -599,7 +703,12 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
     for seg in pieces {
         let (p0, p1) = match seg {
             RegionSeg::Line(a, b) => (a, b),
-            RegionSeg::Arc { center, r, a0, sweep } => (
+            RegionSeg::Arc {
+                center,
+                r,
+                a0,
+                sweep,
+            } => (
                 center + DVec2::new(a0.cos(), a0.sin()) * r,
                 center + DVec2::new((a0 + sweep).cos(), (a0 + sweep).sin()) * r,
             ),
@@ -613,7 +722,12 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
         // Дублирующее ребро (совпадающие стороны двух фигур) не добавляем дважды.
         let mid_of = |s: &RegionSeg| match *s {
             RegionSeg::Line(a, b) => (a + b) * 0.5,
-            RegionSeg::Arc { center, r, a0, sweep } => {
+            RegionSeg::Arc {
+                center,
+                r,
+                a0,
+                sweep,
+            } => {
                 let m = a0 + sweep * 0.5;
                 center + DVec2::new(m.cos(), m.sin()) * r
             }
@@ -621,7 +735,8 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
         };
         let m_new = mid_of(&seg);
         let dup = edges.iter().any(|e| {
-            ((e.u == u && e.v == v) || (e.u == v && e.v == u)) && (mid_of(&e.seg) - m_new).length() < WELD_EPS * 2.0
+            ((e.u == u && e.v == v) || (e.u == v && e.v == u))
+                && (mid_of(&e.seg) - m_new).length() < WELD_EPS * 2.0
         });
         if dup {
             continue;
@@ -631,7 +746,12 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
             RegionSeg::Line(..) => RegionSeg::Line(verts[u], verts[v]),
             other => other,
         };
-        edges.push(GraphEdge { u, v, seg, alive: true });
+        edges.push(GraphEdge {
+            u,
+            v,
+            seg,
+            alive: true,
+        });
     }
 
     // Если два открытых конца контуров (вершины степени 1) сходятся почти вплотную (<= 0.2 мм),
@@ -649,7 +769,9 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
             for &vb in &open[ia + 1..] {
                 let d = (verts[va] - verts[vb]).length();
                 if d <= SNAP_OPEN_ENDS {
-                    let same_edge = edges.iter().any(|e| (e.u == va && e.v == vb) || (e.u == vb && e.v == va));
+                    let same_edge = edges
+                        .iter()
+                        .any(|e| (e.u == va && e.v == vb) || (e.u == vb && e.v == va));
                     if !same_edge && best.is_none_or(|(_, _, bd)| d < bd) {
                         best = Some((va, vb, d));
                     }
@@ -673,8 +795,14 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
             let pb = verts[e.v];
             e.seg = match &e.seg {
                 RegionSeg::Line(..) => RegionSeg::Line(pa, pb),
-                &RegionSeg::Arc { center, r, a0, sweep } => {
-                    let pm = center + DVec2::new((a0 + sweep * 0.5).cos(), (a0 + sweep * 0.5).sin()) * r;
+                &RegionSeg::Arc {
+                    center,
+                    r,
+                    a0,
+                    sweep,
+                } => {
+                    let pm =
+                        center + DVec2::new((a0 + sweep * 0.5).cos(), (a0 + sweep * 0.5).sin()) * r;
                     let b = bulge_through(pa, pb, pm);
                     if b.abs() < 1e-6 {
                         RegionSeg::Line(pa, pb)
@@ -685,8 +813,17 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                         let na1 = (pb.y - nc.y).atan2(pb.x - nc.x);
                         let am = (pm.y - nc.y).atan2(pm.x - nc.x);
                         let sw_ccw = (na1 - na0).rem_euclid(TAU);
-                        let nsweep = if angle_in_arc(am, na0, sw_ccw).is_some() { sw_ccw } else { sw_ccw - TAU };
-                        RegionSeg::Arc { center: nc, r: nr, a0: na0, sweep: nsweep }
+                        let nsweep = if angle_in_arc(am, na0, sw_ccw).is_some() {
+                            sw_ccw
+                        } else {
+                            sw_ccw - TAU
+                        };
+                        RegionSeg::Arc {
+                            center: nc,
+                            r: nr,
+                            a0: na0,
+                            sweep: nsweep,
+                        }
                     }
                 }
                 other => other.clone(),
@@ -731,20 +868,42 @@ pub fn extract_regions(sketch: &Sketch) -> Vec<SketchRegion> {
                 let d = b - a;
                 (d.y.atan2(d.x), (-d.y).atan2(-d.x), RegionSeg::Line(b, a))
             }
-            RegionSeg::Arc { center, r, a0, sweep } => {
+            RegionSeg::Arc {
+                center,
+                r,
+                a0,
+                sweep,
+            } => {
                 let sign = sweep.signum();
                 let tan_start = norm_angle(a0 + sign * PI * 0.5);
                 let tan_end_rev = norm_angle(a0 + sweep - sign * PI * 0.5);
                 (
                     tan_start,
                     tan_end_rev,
-                    RegionSeg::Arc { center, r, a0: a0 + sweep, sweep: -sweep },
+                    RegionSeg::Arc {
+                        center,
+                        r,
+                        a0: a0 + sweep,
+                        sweep: -sweep,
+                    },
                 )
             }
             RegionSeg::Circle { .. } => unreachable!(),
         };
-        halfs.push(HalfEdge { from: e.u, to: e.v, twin: idx + 1, out_angle: ang_uv, seg: e.seg });
-        halfs.push(HalfEdge { from: e.v, to: e.u, twin: idx, out_angle: ang_vu, seg: seg_rev });
+        halfs.push(HalfEdge {
+            from: e.u,
+            to: e.v,
+            twin: idx + 1,
+            out_angle: ang_uv,
+            seg: e.seg,
+        });
+        halfs.push(HalfEdge {
+            from: e.v,
+            to: e.u,
+            twin: idx,
+            out_angle: ang_vu,
+            seg: seg_rev,
+        });
     }
 
     let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); verts.len()];
@@ -880,7 +1039,12 @@ use super::shape::{arc_mid, segment_distance, segment_points, PathPoint};
 fn prim_eval(prim: &Prim, t: f64) -> DVec2 {
     match *prim {
         Prim::Line(a, b) => a + (b - a) * t,
-        Prim::Arc { center, r, a0, sweep } => {
+        Prim::Arc {
+            center,
+            r,
+            a0,
+            sweep,
+        } => {
             let ang = a0 + sweep * t;
             center + DVec2::new(ang.cos(), ang.sin()) * r
         }
@@ -893,21 +1057,37 @@ fn prim_closest(prim: &Prim, p: DVec2) -> (f64, f64) {
         Prim::Line(a, b) => {
             let d = b - a;
             let len2 = d.length_squared();
-            let t = if len2 < 1e-18 { 0.0 } else { ((p - a).dot(d) / len2).clamp(0.0, 1.0) };
+            let t = if len2 < 1e-18 {
+                0.0
+            } else {
+                ((p - a).dot(d) / len2).clamp(0.0, 1.0)
+            };
             (t, (a + d * t - p).length())
         }
-        Prim::Arc { center, r, a0, sweep } => {
+        Prim::Arc {
+            center,
+            r,
+            a0,
+            sweep,
+        } => {
             let mut pts = vec![prim_eval(prim, 0.0)];
             let steps = ((sweep.abs() / (TAU / 48.0)).ceil() as usize).max(4);
             for k in 1..=steps {
                 pts.push(prim_eval(prim, k as f64 / steps as f64));
             }
-            let min_d = pts.windows(2).map(|w| segment_distance(w[0], w[1], p)).fold(f64::INFINITY, f64::min);
+            let min_d = pts
+                .windows(2)
+                .map(|w| segment_distance(w[0], w[1], p))
+                .fold(f64::INFINITY, f64::min);
             let ang = (p.y - center.y).atan2(p.x - center.x);
             let t = angle_in_arc(ang, a0, sweep).unwrap_or_else(|| {
                 let p0 = prim_eval(prim, 0.0);
                 let p1 = prim_eval(prim, 1.0);
-                if (p - p0).length() <= (p - p1).length() { 0.0 } else { 1.0 }
+                if (p - p0).length() <= (p - p1).length() {
+                    0.0
+                } else {
+                    1.0
+                }
             });
             let _ = r;
             (t, min_d)
@@ -935,7 +1115,14 @@ fn collect_all_prims(sketch: &Sketch) -> Vec<(usize, usize, Prim)> {
             }
             SketchShape::Circle { cx, cy, r } => {
                 if *r >= MIN_SIZE {
-                    out.push((si, 0, Prim::Circle { center: DVec2::new(*cx, *cy), r: *r }));
+                    out.push((
+                        si,
+                        0,
+                        Prim::Circle {
+                            center: DVec2::new(*cx, *cy),
+                            r: *r,
+                        },
+                    ));
                 }
             }
             SketchShape::Path { .. } => {
@@ -949,7 +1136,16 @@ fn collect_all_prims(sketch: &Sketch) -> Vec<(usize, usize, Prim)> {
                             let r = arc_radius(a, b, bulge);
                             let a0 = (a.y - center.y).atan2(a.x - center.x);
                             let sweep = 4.0 * bulge.atan();
-                            out.push((si, seg, Prim::Arc { center, r, a0, sweep }));
+                            out.push((
+                                si,
+                                seg,
+                                Prim::Arc {
+                                    center,
+                                    r,
+                                    a0,
+                                    sweep,
+                                },
+                            ));
                         }
                     }
                     seg += 1;
@@ -983,7 +1179,15 @@ fn prim_split_params(all: &[(usize, usize, Prim)], idx: usize) -> Vec<f64> {
                     ts.push(t);
                 }
             }
-            (Prim::Line(a, b), Prim::Arc { center, r, a0, sweep }) => {
+            (
+                Prim::Line(a, b),
+                Prim::Arc {
+                    center,
+                    r,
+                    a0,
+                    sweep,
+                },
+            ) => {
                 for (t, pt) in line_circle_points(*a, *b, *center, *r) {
                     let ang = (pt.y - center.y).atan2(pt.x - center.x);
                     if angle_in_arc(ang, *a0, *sweep).is_some() {
@@ -991,7 +1195,15 @@ fn prim_split_params(all: &[(usize, usize, Prim)], idx: usize) -> Vec<f64> {
                     }
                 }
             }
-            (Prim::Arc { center, r, a0, sweep }, Prim::Line(a, b)) => {
+            (
+                Prim::Arc {
+                    center,
+                    r,
+                    a0,
+                    sweep,
+                },
+                Prim::Line(a, b),
+            ) => {
                 for (_, pt) in line_circle_points(*a, *b, *center, *r) {
                     let ang = (pt.y - center.y).atan2(pt.x - center.x);
                     if let Some(t) = angle_in_arc(ang, *a0, *sweep) {
@@ -999,7 +1211,15 @@ fn prim_split_params(all: &[(usize, usize, Prim)], idx: usize) -> Vec<f64> {
                     }
                 }
             }
-            (Prim::Arc { center: c1, r: r1, a0, sweep }, Prim::Circle { center: c2, r: r2 }) => {
+            (
+                Prim::Arc {
+                    center: c1,
+                    r: r1,
+                    a0,
+                    sweep,
+                },
+                Prim::Circle { center: c2, r: r2 },
+            ) => {
                 for pt in circle_circle_points(*c1, *r1, *c2, *r2) {
                     let ang = (pt.y - c1.y).atan2(pt.x - c1.x);
                     if let Some(t) = angle_in_arc(ang, *a0, *sweep) {
@@ -1007,11 +1227,27 @@ fn prim_split_params(all: &[(usize, usize, Prim)], idx: usize) -> Vec<f64> {
                     }
                 }
             }
-            (Prim::Arc { center: c1, r: r1, a0, sweep }, Prim::Arc { center: c2, r: r2, a0: b0, sweep: bs }) => {
+            (
+                Prim::Arc {
+                    center: c1,
+                    r: r1,
+                    a0,
+                    sweep,
+                },
+                Prim::Arc {
+                    center: c2,
+                    r: r2,
+                    a0: b0,
+                    sweep: bs,
+                },
+            ) => {
                 for pt in circle_circle_points(*c1, *r1, *c2, *r2) {
                     let ang1 = (pt.y - c1.y).atan2(pt.x - c1.x);
                     let ang2 = (pt.y - c2.y).atan2(pt.x - c2.x);
-                    if let (Some(t), Some(_)) = (angle_in_arc(ang1, *a0, *sweep), angle_in_arc(ang2, *b0, *bs)) {
+                    if let (Some(t), Some(_)) = (
+                        angle_in_arc(ang1, *a0, *sweep),
+                        angle_in_arc(ang2, *b0, *bs),
+                    ) {
                         ts.push(t);
                     }
                 }
@@ -1026,7 +1262,15 @@ fn prim_split_params(all: &[(usize, usize, Prim)], idx: usize) -> Vec<f64> {
                     ts.push((pt.y - c1.y).atan2(pt.x - c1.x).rem_euclid(TAU));
                 }
             }
-            (Prim::Circle { center: c1, r: r1 }, Prim::Arc { center: c2, r: r2, a0: b0, sweep: bs }) => {
+            (
+                Prim::Circle { center: c1, r: r1 },
+                Prim::Arc {
+                    center: c2,
+                    r: r2,
+                    a0: b0,
+                    sweep: bs,
+                },
+            ) => {
                 for pt in circle_circle_points(*c1, *r1, *c2, *r2) {
                     let ang2 = (pt.y - c2.y).atan2(pt.x - c2.x);
                     if angle_in_arc(ang2, *b0, *bs).is_some() {
@@ -1040,8 +1284,17 @@ fn prim_split_params(all: &[(usize, usize, Prim)], idx: usize) -> Vec<f64> {
 }
 
 enum TrimSpan {
-    Seg { idx: usize, si: usize, seg: usize, t0: f64, t1: f64 },
-    Circle { si: usize, a0: Option<(f64, f64)> },
+    Seg {
+        idx: usize,
+        si: usize,
+        seg: usize,
+        t0: f64,
+        t1: f64,
+    },
+    Circle {
+        si: usize,
+        a0: Option<(f64, f64)>,
+    },
 }
 
 fn find_trim_span(sketch: &Sketch, pt: DVec2, tol: f64) -> Option<(TrimSpan, Vec<DVec2>)> {
@@ -1088,7 +1341,13 @@ fn find_trim_span(sketch: &Sketch, pt: DVec2, tol: f64) -> Option<(TrimSpan, Vec
                     *center + DVec2::new(ang.cos(), ang.sin()) * *r
                 })
                 .collect();
-            Some((TrimSpan::Circle { si, a0: Some((a_start, a_end)) }, poly))
+            Some((
+                TrimSpan::Circle {
+                    si,
+                    a0: Some((a_start, a_end)),
+                },
+                poly,
+            ))
         }
         Prim::Line(..) | Prim::Arc { .. } => {
             splits.push(0.0);
@@ -1118,7 +1377,16 @@ fn find_trim_span(sketch: &Sketch, pt: DVec2, tol: f64) -> Option<(TrimSpan, Vec
             };
             let _ = bulge_through;
             let _ = arc_mid;
-            Some((TrimSpan::Seg { idx: best_idx, si, seg, t0, t1 }, poly))
+            Some((
+                TrimSpan::Seg {
+                    idx: best_idx,
+                    si,
+                    seg,
+                    t0,
+                    t1,
+                },
+                poly,
+            ))
         }
     }
 }
@@ -1146,7 +1414,13 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
     }
 
     let clear_shape_refs = |sketch: &mut Sketch, s: usize| {
-        let on_s = |r: DimRef| matches!(r, DimRef::Point(sh, _) | DimRef::Segment(sh, _) | DimRef::Circle(sh) if sh == s);
+        let on_s = |r: DimRef| {
+            matches!(
+                r,
+                DimRef::Point(sh, _) | DimRef::Segment(sh, _) | DimRef::Circle(sh) | DimRef::ArcPoint(sh, _, _)
+                    if sh == s
+            )
+        };
         sketch.dims.retain(|d| match *d {
             Dim::Size(r) => !on_s(r),
             Dim::Distance(a, b, _) | Dim::Angle(a, b) => !on_s(a) && !on_s(b),
@@ -1161,7 +1435,11 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
             sketch.remove_shape(si);
             return Ok(true);
         }
-        TrimSpan::Circle { si, a0: Some((cut_start, cut_end)), .. } => {
+        TrimSpan::Circle {
+            si,
+            a0: Some((cut_start, cut_end)),
+            ..
+        } => {
             let SketchShape::Circle { cx, cy, r } = sketch.shapes[si] else {
                 return Ok(false);
             };
@@ -1176,7 +1454,13 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
             let bulge = (sweep / 4.0).tan();
             sketch.shapes[si] = SketchShape::Path {
                 points: vec![
-                    PathPoint { id: 0, x: p_start.x, y: p_start.y, bulge, ..Default::default() },
+                    PathPoint {
+                        id: 0,
+                        x: p_start.x,
+                        y: p_start.y,
+                        bulge,
+                        ..Default::default()
+                    },
                     PathPoint::new(p_end),
                 ],
                 closed: false,
@@ -1184,7 +1468,13 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
             clear_shape_refs(sketch, si);
             return Ok(true);
         }
-        TrimSpan::Seg { idx, si, seg, t0, t1 } => {
+        TrimSpan::Seg {
+            idx,
+            si,
+            seg,
+            t0,
+            t1,
+        } => {
             let all = collect_all_prims(sketch);
             let prim = all[idx].2.clone();
             if matches!(sketch.shapes[si], SketchShape::Rect { .. }) {
@@ -1224,12 +1514,18 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                         }
                         out.push(pt);
                     }
-                    sketch.shapes[si] = SketchShape::Path { points: out, closed: false };
+                    sketch.shapes[si] = SketchShape::Path {
+                        points: out,
+                        closed: false,
+                    };
                     clear_shape_refs(sketch, si);
                 } else if seg == 0 {
                     let out = points[1..].to_vec();
                     if out.len() >= 2 {
-                        sketch.shapes[si] = SketchShape::Path { points: out, closed: false };
+                        sketch.shapes[si] = SketchShape::Path {
+                            points: out,
+                            closed: false,
+                        };
                     } else {
                         sketch.remove_shape(si);
                     }
@@ -1240,7 +1536,10 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                         last.bulge = 0.0;
                     }
                     if out.len() >= 2 {
-                        sketch.shapes[si] = SketchShape::Path { points: out, closed: false };
+                        sketch.shapes[si] = SketchShape::Path {
+                            points: out,
+                            closed: false,
+                        };
                     } else {
                         sketch.remove_shape(si);
                     }
@@ -1251,9 +1550,15 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                         last.bulge = 0.0;
                     }
                     let right = points[seg + 1..].to_vec();
-                    sketch.shapes[si] = SketchShape::Path { points: left, closed: false };
+                    sketch.shapes[si] = SketchShape::Path {
+                        points: left,
+                        closed: false,
+                    };
                     if right.len() >= 2 {
-                        sketch.shapes.push(SketchShape::Path { points: right, closed: false });
+                        sketch.shapes.push(SketchShape::Path {
+                            points: right,
+                            closed: false,
+                        });
                     }
                     clear_shape_refs(sketch, si);
                 }
@@ -1264,9 +1569,20 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                 // Отрезается начало [0, t1], остаётся правый кусок [t1, 1].
                 let p_cut = prim_eval(&prim, t1);
                 let b_rem = sub_bulge(t1, 1.0);
-                let head = PathPoint { id: 0, x: p_cut.x, y: p_cut.y, bulge: b_rem, construction: orig_constr, ..Default::default() };
+                let head = PathPoint {
+                    id: 0,
+                    x: p_cut.x,
+                    y: p_cut.y,
+                    bulge: b_rem,
+                    construction: orig_constr,
+                    ..Default::default()
+                };
                 if !closed && seg == 0 {
-                    if let SketchShape::Path { points: ref mut pts, .. } = sketch.shapes[si] {
+                    if let SketchShape::Path {
+                        points: ref mut pts,
+                        ..
+                    } = sketch.shapes[si]
+                    {
                         pts[0].x = p_cut.x;
                         pts[0].y = p_cut.y;
                         pts[0].bulge = b_rem;
@@ -1282,7 +1598,10 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                         }
                         out.push(pt);
                     }
-                    sketch.shapes[si] = SketchShape::Path { points: out, closed: false };
+                    sketch.shapes[si] = SketchShape::Path {
+                        points: out,
+                        closed: false,
+                    };
                     clear_shape_refs(sketch, si);
                 } else {
                     let mut left = points[..=seg].to_vec();
@@ -1292,8 +1611,14 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                     let mut right = Vec::with_capacity(n - seg);
                     right.push(head);
                     right.extend_from_slice(&points[seg + 1..]);
-                    sketch.shapes[si] = SketchShape::Path { points: left, closed: false };
-                    sketch.shapes.push(SketchShape::Path { points: right, closed: false });
+                    sketch.shapes[si] = SketchShape::Path {
+                        points: left,
+                        closed: false,
+                    };
+                    sketch.shapes.push(SketchShape::Path {
+                        points: right,
+                        closed: false,
+                    });
                     clear_shape_refs(sketch, si);
                 }
                 return Ok(true);
@@ -1305,7 +1630,11 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                 let b_rem = sub_bulge(0.0, t0);
                 let tail = PathPoint::new(p_cut);
                 if !closed && seg == n - 2 {
-                    if let SketchShape::Path { points: ref mut pts, .. } = sketch.shapes[si] {
+                    if let SketchShape::Path {
+                        points: ref mut pts,
+                        ..
+                    } = sketch.shapes[si]
+                    {
                         pts[seg].bulge = b_rem;
                         pts[n - 1].x = p_cut.x;
                         pts[n - 1].y = p_cut.y;
@@ -1321,16 +1650,25 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                         out.push(pt);
                     }
                     out.push(tail);
-                    sketch.shapes[si] = SketchShape::Path { points: out, closed: false };
+                    sketch.shapes[si] = SketchShape::Path {
+                        points: out,
+                        closed: false,
+                    };
                     clear_shape_refs(sketch, si);
                 } else {
                     let mut left = points[..=seg].to_vec();
                     left[seg].bulge = b_rem;
                     left.push(tail);
                     let right = points[seg + 1..].to_vec();
-                    sketch.shapes[si] = SketchShape::Path { points: left, closed: false };
+                    sketch.shapes[si] = SketchShape::Path {
+                        points: left,
+                        closed: false,
+                    };
                     if right.len() >= 2 {
-                        sketch.shapes.push(SketchShape::Path { points: right, closed: false });
+                        sketch.shapes.push(SketchShape::Path {
+                            points: right,
+                            closed: false,
+                        });
                     }
                     clear_shape_refs(sketch, si);
                 }
@@ -1342,7 +1680,14 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
             let p2 = prim_eval(&prim, t1);
             let b1 = sub_bulge(0.0, t0);
             let b2 = sub_bulge(t1, 1.0);
-            let head = PathPoint { id: 0, x: p2.x, y: p2.y, bulge: b2, construction: orig_constr, ..Default::default() };
+            let head = PathPoint {
+                id: 0,
+                x: p2.x,
+                y: p2.y,
+                bulge: b2,
+                construction: orig_constr,
+                ..Default::default()
+            };
             let tail = PathPoint::new(p1);
             if closed {
                 let mut out = Vec::with_capacity(n + 2);
@@ -1356,7 +1701,10 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                     out.push(pt);
                 }
                 out.push(tail);
-                sketch.shapes[si] = SketchShape::Path { points: out, closed: false };
+                sketch.shapes[si] = SketchShape::Path {
+                    points: out,
+                    closed: false,
+                };
             } else {
                 let mut left = points[..=seg].to_vec();
                 left[seg].bulge = b1;
@@ -1364,8 +1712,14 @@ pub fn trim_at(sketch: &mut Sketch, pt: DVec2, tol: f64) -> Result<bool, String>
                 let mut right = Vec::with_capacity(n - seg);
                 right.push(head);
                 right.extend_from_slice(&points[seg + 1..]);
-                sketch.shapes[si] = SketchShape::Path { points: left, closed: false };
-                sketch.shapes.push(SketchShape::Path { points: right, closed: false });
+                sketch.shapes[si] = SketchShape::Path {
+                    points: left,
+                    closed: false,
+                };
+                sketch.shapes.push(SketchShape::Path {
+                    points: right,
+                    closed: false,
+                });
             }
             clear_shape_refs(sketch, si);
             Ok(true)
@@ -1383,14 +1737,32 @@ mod tests {
         let s = Sketch::new(
             Plane::TOP,
             vec![
-                SketchShape::Rect { x: 0.0, y: 0.0, w: 20.0, h: 10.0 },
-                SketchShape::Rect { x: 10.0, y: 0.0, w: 20.0, h: 10.0 },
+                SketchShape::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 20.0,
+                    h: 10.0,
+                },
+                SketchShape::Rect {
+                    x: 10.0,
+                    y: 0.0,
+                    w: 20.0,
+                    h: 10.0,
+                },
             ],
         );
         let regs = extract_regions(&s);
-        assert_eq!(regs.len(), 3, "два перекрывающихся прямоугольника дают 3 области: {:?}", regs.iter().map(|r| r.area).collect::<Vec<_>>());
+        assert_eq!(
+            regs.len(),
+            3,
+            "два перекрывающихся прямоугольника дают 3 области: {:?}",
+            regs.iter().map(|r| r.area).collect::<Vec<_>>()
+        );
         let total: f64 = regs.iter().map(|r| r.area).sum();
-        assert!((total - 300.0).abs() < 0.5, "суммарная площадь 300, получено {total}");
+        assert!(
+            (total - 300.0).abs() < 0.5,
+            "суммарная площадь 300, получено {total}"
+        );
         assert!(regs.iter().any(|r| r.contains_point(DVec2::new(5.0, 5.0))));
         assert!(regs.iter().any(|r| r.contains_point(DVec2::new(15.0, 5.0))));
         assert!(regs.iter().any(|r| r.contains_point(DVec2::new(25.0, 5.0))));
@@ -1401,15 +1773,26 @@ mod tests {
         let s = Sketch::new(
             Plane::TOP,
             vec![
-                SketchShape::Circle { cx: 0.0, cy: 0.0, r: 10.0 },
+                SketchShape::Circle {
+                    cx: 0.0,
+                    cy: 0.0,
+                    r: 10.0,
+                },
                 SketchShape::Path {
-                    points: vec![PathPoint::new(DVec2::new(-15.0, 0.0)), PathPoint::new(DVec2::new(15.0, 0.0))],
+                    points: vec![
+                        PathPoint::new(DVec2::new(-15.0, 0.0)),
+                        PathPoint::new(DVec2::new(15.0, 0.0)),
+                    ],
                     closed: false,
                 },
             ],
         );
         let regs = extract_regions(&s);
-        assert_eq!(regs.len(), 2, "круг, рассечённый линией с хвостами, даёт 2 полукруга");
+        assert_eq!(
+            regs.len(),
+            2,
+            "круг, рассечённый линией с хвостами, даёт 2 полукруга"
+        );
         assert!(regs.iter().any(|r| r.contains_point(DVec2::new(0.0, 5.0))));
         assert!(regs.iter().any(|r| r.contains_point(DVec2::new(0.0, -5.0))));
     }
@@ -1419,8 +1802,17 @@ mod tests {
         let s = Sketch::new(
             Plane::TOP,
             vec![
-                SketchShape::Rect { x: -20.0, y: -20.0, w: 40.0, h: 40.0 },
-                SketchShape::Circle { cx: 0.0, cy: 0.0, r: 5.0 },
+                SketchShape::Rect {
+                    x: -20.0,
+                    y: -20.0,
+                    w: 40.0,
+                    h: 40.0,
+                },
+                SketchShape::Circle {
+                    cx: 0.0,
+                    cy: 0.0,
+                    r: 5.0,
+                },
             ],
         );
         let regs = extract_regions(&s);
@@ -1429,7 +1821,10 @@ mod tests {
         let hole = regs.iter().find(|r| r.depth == 1).unwrap();
         assert!(!ring.contains_point(DVec2::ZERO), "центр в дырке кольца");
         assert!(ring.contains_point(DVec2::new(15.0, 0.0)));
-        assert!(ring.contains_point(ring.anchor), "якорь кольца должен лежать строго внутри кольца");
+        assert!(
+            ring.contains_point(ring.anchor),
+            "якорь кольца должен лежать строго внутри кольца"
+        );
         assert!(hole.contains_point(DVec2::ZERO));
     }
 
@@ -1440,11 +1835,17 @@ mod tests {
             Plane::TOP,
             vec![
                 SketchShape::Path {
-                    points: vec![PathPoint::new(DVec2::new(0.0, 5.0)), PathPoint::new(DVec2::new(25.0, 5.0))],
+                    points: vec![
+                        PathPoint::new(DVec2::new(0.0, 5.0)),
+                        PathPoint::new(DVec2::new(25.0, 5.0)),
+                    ],
                     closed: false,
                 },
                 SketchShape::Path {
-                    points: vec![PathPoint::new(DVec2::new(10.0, 0.0)), PathPoint::new(DVec2::new(10.0, 15.0))],
+                    points: vec![
+                        PathPoint::new(DVec2::new(10.0, 0.0)),
+                        PathPoint::new(DVec2::new(10.0, 15.0)),
+                    ],
                     closed: false,
                 },
             ],
@@ -1452,15 +1853,25 @@ mod tests {
         assert!(trim_at(&mut s, DVec2::new(18.0, 5.0), 1.0).unwrap());
         let pts = s.shapes[0].points();
         assert!((pts[0] - DVec2::new(0.0, 5.0)).length() < 1e-6);
-        assert!((pts[1] - DVec2::new(10.0, 5.0)).length() < 1e-6, "обрезано до x=10: {pts:?}");
+        assert!(
+            (pts[1] - DVec2::new(10.0, 5.0)).length() < 1e-6,
+            "обрезано до x=10: {pts:?}"
+        );
 
         // Окружность пересечена горизонтальной линией y = 0: вырезаем верхнюю половину.
         let mut s2 = Sketch::new(
             Plane::TOP,
             vec![
-                SketchShape::Circle { cx: 0.0, cy: 0.0, r: 10.0 },
+                SketchShape::Circle {
+                    cx: 0.0,
+                    cy: 0.0,
+                    r: 10.0,
+                },
                 SketchShape::Path {
-                    points: vec![PathPoint::new(DVec2::new(-15.0, 0.0)), PathPoint::new(DVec2::new(15.0, 0.0))],
+                    points: vec![
+                        PathPoint::new(DVec2::new(-15.0, 0.0)),
+                        PathPoint::new(DVec2::new(15.0, 0.0)),
+                    ],
                     closed: false,
                 },
             ],
@@ -1478,9 +1889,17 @@ mod tests {
         let mut s3 = Sketch::new(
             Plane::TOP,
             vec![
-                SketchShape::Rect { x: 0.0, y: 0.0, w: 20.0, h: 10.0 },
+                SketchShape::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 20.0,
+                    h: 10.0,
+                },
                 SketchShape::Path {
-                    points: vec![PathPoint::new(DVec2::new(10.0, -5.0)), PathPoint::new(DVec2::new(10.0, 15.0))],
+                    points: vec![
+                        PathPoint::new(DVec2::new(10.0, -5.0)),
+                        PathPoint::new(DVec2::new(10.0, 15.0)),
+                    ],
                     closed: false,
                 },
             ],

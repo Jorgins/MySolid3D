@@ -39,7 +39,9 @@ fn pt2(v: &Value) -> Result<DVec2, String> {
 }
 
 fn pt2_of(v: &Value, key: &str) -> Result<DVec2, String> {
-    pt2(v.get(key).ok_or_else(|| format!("нужна точка в поле «{key}»"))?)
+    pt2(v
+        .get(key)
+        .ok_or_else(|| format!("нужна точка в поле «{key}»"))?)
 }
 
 fn round6(x: f64) -> f64 {
@@ -59,7 +61,10 @@ fn parse_color_spec(c: Option<ColorSpec>) -> Result<Option<Rgb>, String> {
             if h.len() != 6 {
                 return Err("цвет — [r, g, b] или строка #RRGGBB".into());
             }
-            let ch = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).map_err(|_| "цвет — строка #RRGGBB".to_string());
+            let ch = |i: usize| {
+                u8::from_str_radix(&h[i..i + 2], 16)
+                    .map_err(|_| "цвет — строка #RRGGBB".to_string())
+            };
             Ok(Some([ch(0)?, ch(2)?, ch(4)?]))
         }
     }
@@ -88,8 +93,17 @@ fn parse_material(s: &str) -> Result<Material, String> {
 
 /// Фигура эскиза из описания в JSON.
 fn parse_shape(v: &Value) -> Result<SketchShape, String> {
-    let kind = v.get("type").and_then(Value::as_str).ok_or("у фигуры нужно поле «type»")?;
-    let positive = |x: f64, what: &str| if x > MIN_SIZE { Ok(x) } else { Err(format!("{what} должен быть больше нуля")) };
+    let kind = v
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or("у фигуры нужно поле «type»")?;
+    let positive = |x: f64, what: &str| {
+        if x > MIN_SIZE {
+            Ok(x)
+        } else {
+            Err(format!("{what} должен быть больше нуля"))
+        }
+    };
     // Центр: либо «center»: [x, y], либо «cx», «cy».
     let center = |v: &Value| -> Result<DVec2, String> {
         match v.get("center") {
@@ -212,7 +226,10 @@ fn extrude_start_json(start: ExtrudeStart) -> Value {
     }
 }
 
-fn parse_extrude_start(offset: Option<f64>, vertex: Option<[f64; 3]>) -> Result<ExtrudeStart, String> {
+fn parse_extrude_start(
+    offset: Option<f64>,
+    vertex: Option<[f64; 3]>,
+) -> Result<ExtrudeStart, String> {
     if let Some(v) = vertex {
         if !v.iter().all(|x| x.is_finite()) {
             return Err("координаты вершины должны быть конечными числами".into());
@@ -240,11 +257,25 @@ fn feature_json(f: &crate::model::Feature) -> Value {
             "shapes": s.shapes.iter().enumerate().map(|(i, sh)| shape_json(i, sh)).collect::<Vec<_>>(),
             "has_image": s.image.is_some(),
         }),
-        FeatureKind::Boss { sketch, depth, flip, both, depth2, separate, start } => json!({
+        FeatureKind::Boss {
+            sketch,
+            depth,
+            flip,
+            both,
+            depth2,
+            separate,
+            start,
+        } => json!({
             "type": "boss", "sketch": sketch, "depth": depth, "flip": flip, "both": both, "depth2": depth2,
             "separate": separate, "start": extrude_start_json(*start)
         }),
-        FeatureKind::Revolve { sketch, angle, flip, separate, .. } => {
+        FeatureKind::Revolve {
+            sketch,
+            angle,
+            flip,
+            separate,
+            ..
+        } => {
             json!({"type": "revolve", "sketch": sketch, "angle": angle, "flip": flip, "separate": separate})
         }
         FeatureKind::Helix {
@@ -264,20 +295,47 @@ fn feature_json(f: &crate::model::Feature) -> Value {
             "pitch": pitch, "turns": turns, "section_diameter": section_diameter,
             "flip": flip, "left_hand": left_hand, "cut": cut, "separate": separate
         }),
-        FeatureKind::Sweep { sketch, path_sketch, path_shape, frenet, cut, separate } => json!({
+        FeatureKind::Sweep {
+            sketch,
+            path_sketch,
+            path_shape,
+            frenet,
+            cut,
+            separate,
+        } => json!({
             "type": "sweep", "sketch": sketch, "path_sketch": path_sketch, "path_shape": path_shape,
             "frenet": frenet, "cut": cut, "separate": separate
         }),
-        FeatureKind::Cut { sketch, depth, through_all, flip, both, through_all2, depth2, start } => json!({
+        FeatureKind::Cut {
+            sketch,
+            depth,
+            through_all,
+            flip,
+            both,
+            through_all2,
+            depth2,
+            start,
+        } => json!({
             "type": "cut", "sketch": sketch, "depth": depth, "through_all": through_all, "flip": flip,
             "both": both, "through_all2": through_all2, "depth2": depth2, "start": extrude_start_json(*start)
         }),
-        FeatureKind::Fillet { edges, radius } => json!({"type": "fillet", "edges": edges.len(), "radius": radius}),
-        FeatureKind::Chamfer { edges, distance } => json!({"type": "chamfer", "edges": edges.len(), "distance": distance}),
-        FeatureKind::Boolean { op, target, tool, separate } => json!({
+        FeatureKind::Fillet { edges, radius } => {
+            json!({"type": "fillet", "edges": edges.len(), "radius": radius})
+        }
+        FeatureKind::Chamfer { edges, distance } => {
+            json!({"type": "chamfer", "edges": edges.len(), "distance": distance})
+        }
+        FeatureKind::Boolean {
+            op,
+            target,
+            tool,
+            separate,
+        } => json!({
             "type": "boolean", "op": op.label(), "target": target, "tool": tool, "separate": separate
         }),
-        FeatureKind::ImportBody { offset, rotate_deg, .. } => json!({
+        FeatureKind::ImportBody {
+            offset, rotate_deg, ..
+        } => json!({
             "type": "import_body", "offset": offset, "rotate_deg": rotate_deg
         }),
     };
@@ -312,7 +370,10 @@ impl App {
         }
         match crate::server::start(self.api_port, ctx.clone()) {
             Ok((server, rx)) => {
-                self.status = format!("API включён: http://127.0.0.1:{}/ (инструкция по этому адресу)", server.port);
+                self.status = format!(
+                    "API включён: http://127.0.0.1:{}/ (инструкция по этому адресу)",
+                    server.port
+                );
                 self.api = Some(server);
                 self.api_rx = Some(rx);
             }
@@ -323,7 +384,10 @@ impl App {
     fn api_request(&mut self, body: &str) -> String {
         let value: Value = match serde_json::from_str(body) {
             Ok(v) => v,
-            Err(e) => return json!({"ok": false, "error": format!("тело запроса — не JSON: {e}")}).to_string(),
+            Err(e) => {
+                return json!({"ok": false, "error": format!("тело запроса — не JSON: {e}")})
+                    .to_string()
+            }
         };
         // Одна команда, список команд или {"commands": [...]}.
         let (commands, batch) = match &value {
@@ -341,7 +405,8 @@ impl App {
         let mut results = Vec::new();
         let mut all_ok = true;
         for raw in &commands {
-            let parsed = serde_json::from_value::<ApiCommand>(raw.clone()).map_err(|e| format!("неверная команда: {e}"));
+            let parsed = serde_json::from_value::<ApiCommand>(raw.clone())
+                .map_err(|e| format!("неверная команда: {e}"));
             let res = parsed.and_then(|cmd| self.api_command(cmd));
             match res {
                 Ok(mut v) => {
@@ -360,10 +425,15 @@ impl App {
             self.need_fit = true;
         }
         if !batch {
-            return results.into_iter().next().unwrap_or(json!({"ok": false, "error": "пустая команда"})).to_string();
+            return results
+                .into_iter()
+                .next()
+                .unwrap_or(json!({"ok": false, "error": "пустая команда"}))
+                .to_string();
         }
         let done = results.len();
-        json!({"ok": all_ok, "executed": done, "total": commands.len(), "results": results}).to_string()
+        json!({"ok": all_ok, "executed": done, "total": commands.len(), "results": results})
+            .to_string()
     }
 
     /// Синхронное перестроение через `CadWorker` для немедленного ответа HTTP API.
@@ -389,13 +459,19 @@ impl App {
             let o = k as usize * 7;
             DVec3::new(v[o] as f64, v[o + 1] as f64, v[o + 2] as f64)
         };
-        let total: f64 =
-            self.mesh.indices.chunks_exact(3).map(|t| at(t[0]).dot(at(t[1]).cross(at(t[2]))) / 6.0).sum();
+        let total: f64 = self
+            .mesh
+            .indices
+            .chunks_exact(3)
+            .map(|t| at(t[0]).dot(at(t[1]).cross(at(t[2]))) / 6.0)
+            .sum();
         total.abs()
     }
 
     fn api_sketch_mut(&mut self, id: u64) -> Result<&mut crate::model::Sketch, String> {
-        self.part.sketch_mut(id).ok_or_else(|| format!("эскиз {id} не найден"))
+        self.part
+            .sketch_mut(id)
+            .ok_or_else(|| format!("эскиз {id} не найден"))
     }
 
     /// Номера рёбер для скругления или фаски: «edges», «faces», «edge_mids» или «all»; ребро запоминается точкой на нём.
@@ -417,13 +493,20 @@ impl App {
         }
         if let Some(list) = edges {
             for &i in list {
-                add(self.mesh.edges.get(i).ok_or_else(|| format!("ребра {i} нет (всего {})", self.mesh.edges.len()))?.mid);
+                add(self
+                    .mesh
+                    .edges
+                    .get(i)
+                    .ok_or_else(|| format!("ребра {i} нет (всего {})", self.mesh.edges.len()))?
+                    .mid);
             }
         }
         if let Some(list) = faces {
             for &i in list {
                 let face =
-                    self.mesh.faces.get(i).ok_or_else(|| format!("грани {i} нет (всего {})", self.mesh.faces.len()))?;
+                    self.mesh.faces.get(i).ok_or_else(|| {
+                        format!("грани {i} нет (всего {})", self.mesh.faces.len())
+                    })?;
                 face.edges.iter().for_each(|e| add(*e));
             }
         }
@@ -433,7 +516,10 @@ impl App {
             }
         }
         if mids.is_empty() {
-            return Err("не указаны рёбра: передайте «edges» (номера из команды edges), «faces» или «all»".into());
+            return Err(
+                "не указаны рёбра: передайте «edges» (номера из команды edges), «faces» или «all»"
+                    .into(),
+            );
         }
         Ok(mids)
     }
@@ -505,7 +591,12 @@ impl App {
             }
 
             // ----- плоскости и эскизы -----
-            ApiCommand::AddPlane { points, point, line, name } => {
+            ApiCommand::AddPlane {
+                points,
+                point,
+                line,
+                name,
+            } => {
                 let def = match (points, point, line) {
                     (Some(pts), _, _) if pts.len() >= 3 => crate::model::PlaneDef::ThreePoints([
                         DVec3::from_array(pts[0]),
@@ -517,7 +608,11 @@ impl App {
                         line_a: DVec3::from_array(a),
                         line_b: DVec3::from_array(b),
                     },
-                    _ => return Err("укажите «points» (3 точки) либо «point» и «line» ([a, b])".into()),
+                    _ => {
+                        return Err(
+                            "укажите «points» (3 точки) либо «point» и «line» ([a, b])".into()
+                        )
+                    }
                 };
                 let dp = crate::model::DatumPlane::from_def(def)?;
                 let id = self.part.add("Плоскость", FeatureKind::Plane(dp));
@@ -529,7 +624,13 @@ impl App {
                 self.api_sync();
                 Ok(json!({"id": id}))
             }
-            ApiCommand::AddSketch { face, plane, plane_id, offset, name } => {
+            ApiCommand::AddSketch {
+                face,
+                plane,
+                plane_id,
+                offset,
+                name,
+            } => {
                 let (mut pl, support) = match (face, plane_id, plane) {
                     (Some(i), _, _) => {
                         let f = self.mesh.faces.get(i).ok_or_else(|| format!("грани {i} нет"))?;
@@ -572,11 +673,15 @@ impl App {
                     if !d.is_finite() {
                         return Err("смещение «offset» должно быть числом".into());
                     }
-                    pl = Plane { origin: pl.origin + pl.normal() * d, ..pl };
+                    pl = Plane {
+                        origin: pl.origin + pl.normal() * d,
+                        ..pl
+                    };
                 }
-                let id = self
-                    .part
-                    .add("Эскиз", FeatureKind::Sketch(crate::model::Sketch::with_support(pl, support)));
+                let id = self.part.add(
+                    "Эскиз",
+                    FeatureKind::Sketch(crate::model::Sketch::with_support(pl, support)),
+                );
                 if let Some(name) = name {
                     if let Some(f) = self.part.feature_mut(id) {
                         f.name = name;
@@ -585,7 +690,11 @@ impl App {
                 self.api_sync();
                 Ok(json!({"id": id}))
             }
-            ApiCommand::SketchAdd { sketch: sk_id, shape, shapes } => {
+            ApiCommand::SketchAdd {
+                sketch: sk_id,
+                shape,
+                shapes,
+            } => {
                 let parsed_shapes: Vec<SketchShape> = match (shape, shapes) {
                     (Some(s), _) => vec![parse_shape(&s)?],
                     (None, Some(list)) => list.iter().map(parse_shape).collect::<Result<_, _>>()?,
@@ -598,19 +707,39 @@ impl App {
                 self.api_sync();
                 Ok(json!({"indexes": added}))
             }
-            ApiCommand::SketchRemoveShape { sketch: sk_id, index } => {
+            ApiCommand::SketchRemoveShape {
+                sketch: sk_id,
+                index,
+            } => {
                 let sketch = self.api_sketch_mut(sk_id)?;
                 if index >= sketch.shapes.len() {
-                    return Err(format!("фигуры {index} нет (всего {})", sketch.shapes.len()));
+                    return Err(format!(
+                        "фигуры {index} нет (всего {})",
+                        sketch.shapes.len()
+                    ));
                 }
                 sketch.remove_shape(index);
                 self.api_sync();
                 Ok(json!({}))
             }
-            ApiCommand::SketchTransform { sketch: sk_id, index, op, dx, dy, angle, factor, about } => {
+            ApiCommand::SketchTransform {
+                sketch: sk_id,
+                index,
+                op,
+                dx,
+                dy,
+                angle,
+                factor,
+                about,
+            } => {
                 let sketch = self.api_sketch_mut(sk_id)?;
-                let shape = sketch.shapes.get_mut(index).ok_or_else(|| format!("фигуры {index} нет"))?;
-                let pivot = about.map(DVec2::from_array).unwrap_or_else(|| shape.center());
+                let shape = sketch
+                    .shapes
+                    .get_mut(index)
+                    .ok_or_else(|| format!("фигуры {index} нет"))?;
+                let pivot = about
+                    .map(DVec2::from_array)
+                    .unwrap_or_else(|| shape.center());
                 match op.as_str() {
                     "move" => shape.translate(DVec2::new(dx.unwrap_or(0.0), dy.unwrap_or(0.0))),
                     "rotate" => {
@@ -626,15 +755,26 @@ impl App {
                 self.api_sync();
                 Ok(json!({}))
             }
-            ApiCommand::SketchConstruction { sketch: sk_id, shape, segment, on } => {
-                self.api_sketch_mut(sk_id)?.set_construction(shape, segment, on.unwrap_or(true))?;
+            ApiCommand::SketchConstruction {
+                sketch: sk_id,
+                shape,
+                segment,
+                on,
+            } => {
+                self.api_sketch_mut(sk_id)?
+                    .set_construction(shape, segment, on.unwrap_or(true))?;
                 self.api_sync();
                 Ok(json!({}))
             }
-            ApiCommand::SketchImportSvg { sketch: sk_id, svg, path } => {
+            ApiCommand::SketchImportSvg {
+                sketch: sk_id,
+                svg,
+                path,
+            } => {
                 let text = match (svg, path) {
                     (Some(t), _) => t,
-                    (None, Some(p)) => std::fs::read_to_string(p).map_err(|e| format!("не удалось прочитать файл: {e}"))?,
+                    (None, Some(p)) => std::fs::read_to_string(p)
+                        .map_err(|e| format!("не удалось прочитать файл: {e}"))?,
                     _ => return Err("нужен текст «svg» или путь «path»".into()),
                 };
                 let shapes = crate::svg::parse(&text)?;
@@ -665,7 +805,8 @@ impl App {
                 let is_both = both.unwrap_or(depth2.is_some());
                 let d2 = depth2.unwrap_or(depth);
                 if !depth.is_finite()
-                    || (is_both && (!d2.is_finite() || depth < 0.0 || d2 < 0.0 || depth + d2 < MIN_SIZE))
+                    || (is_both
+                        && (!d2.is_finite() || depth < 0.0 || d2 < 0.0 || depth + d2 < MIN_SIZE))
                     || (!is_both && depth < MIN_SIZE)
                 {
                     return Err("глубина должна быть больше нуля".into());
@@ -697,16 +838,29 @@ impl App {
                 self.api_sync();
                 Ok(self.api_feature_result(id))
             }
-            ApiCommand::Boolean { op, target, tool, separate, name } => {
+            ApiCommand::Boolean {
+                op,
+                target,
+                tool,
+                separate,
+                name,
+            } => {
                 let op = match op.as_str() {
                     "union" => crate::model::BooleanOp::Union,
                     "subtract" => crate::model::BooleanOp::Subtract,
                     "intersect" => crate::model::BooleanOp::Intersect,
-                    other => return Err(format!("операция «{other}»: union, subtract или intersect")),
+                    other => {
+                        return Err(format!("операция «{other}»: union, subtract или intersect"))
+                    }
                 };
                 let id = self.part.add(
                     op.label(),
-                    FeatureKind::Boolean { op, target, tool, separate: separate.unwrap_or(false) },
+                    FeatureKind::Boolean {
+                        op,
+                        target,
+                        tool,
+                        separate: separate.unwrap_or(false),
+                    },
                 );
                 if let Some(name) = name {
                     if let Some(f) = self.part.feature_mut(id) {
@@ -775,16 +929,53 @@ impl App {
                 self.api_sync();
                 Ok(self.api_feature_result(id))
             }
-            ApiCommand::Fillet { radius, edges, faces, edge_mids, all } => {
-                let mids = self.collect_edge_mids(edges.as_deref(), faces.as_deref(), edge_mids.as_deref(), all)?;
-                let id = self.part.add("Скругление", FeatureKind::Fillet { edges: mids, radius });
+            ApiCommand::Fillet {
+                radius,
+                edges,
+                faces,
+                edge_mids,
+                all,
+            } => {
+                let mids = self.collect_edge_mids(
+                    edges.as_deref(),
+                    faces.as_deref(),
+                    edge_mids.as_deref(),
+                    all,
+                )?;
+                let id = self.part.add(
+                    "Скругление",
+                    FeatureKind::Fillet {
+                        edges: mids,
+                        radius,
+                    },
+                );
                 self.api_sync();
                 Ok(self.api_feature_result(id))
             }
-            ApiCommand::Chamfer { distance, size, edges, faces, edge_mids, all } => {
-                let dist = distance.or(size).ok_or("нужен размер фаски «distance» или «size»")?;
-                let mids = self.collect_edge_mids(edges.as_deref(), faces.as_deref(), edge_mids.as_deref(), all)?;
-                let id = self.part.add("Фаска", FeatureKind::Chamfer { edges: mids, distance: dist });
+            ApiCommand::Chamfer {
+                distance,
+                size,
+                edges,
+                faces,
+                edge_mids,
+                all,
+            } => {
+                let dist = distance
+                    .or(size)
+                    .ok_or("нужен размер фаски «distance» или «size»")?;
+                let mids = self.collect_edge_mids(
+                    edges.as_deref(),
+                    faces.as_deref(),
+                    edge_mids.as_deref(),
+                    all,
+                )?;
+                let id = self.part.add(
+                    "Фаска",
+                    FeatureKind::Chamfer {
+                        edges: mids,
+                        distance: dist,
+                    },
+                );
                 self.api_sync();
                 Ok(self.api_feature_result(id))
             }
@@ -818,12 +1009,22 @@ impl App {
                         s.region_sel.push((id, list));
                     }
                 }
-                let feature = self.part.feature_mut(id).ok_or_else(|| format!("элемент {id} не найден"))?;
+                let feature = self
+                    .part
+                    .feature_mut(id)
+                    .ok_or_else(|| format!("элемент {id} не найден"))?;
                 if let Some(name) = name {
                     feature.name = name;
                 }
                 match &mut feature.kind {
-                    FeatureKind::Boss { depth: d, flip: fl, both: b, depth2: d2, start: st, .. } => {
+                    FeatureKind::Boss {
+                        depth: d,
+                        flip: fl,
+                        both: b,
+                        depth2: d2,
+                        start: st,
+                        ..
+                    } => {
                         *d = depth.unwrap_or(*d);
                         *fl = flip.unwrap_or(*fl);
                         *b = both.unwrap_or(*b || depth2.is_some());
@@ -832,7 +1033,9 @@ impl App {
                             *st = s;
                         }
                     }
-                    FeatureKind::Revolve { angle: a, flip: fl, .. } => {
+                    FeatureKind::Revolve {
+                        angle: a, flip: fl, ..
+                    } => {
                         *a = depth.unwrap_or(*a);
                         *fl = flip.unwrap_or(*fl);
                     }
@@ -849,7 +1052,8 @@ impl App {
                         *d = depth.unwrap_or(*d);
                         *fl = flip.unwrap_or(*fl);
                         *th = through_all.unwrap_or(*th);
-                        *b = both.unwrap_or(*b || depth2.is_some() || through_all2.unwrap_or(false));
+                        *b =
+                            both.unwrap_or(*b || depth2.is_some() || through_all2.unwrap_or(false));
                         *th2 = through_all2.unwrap_or(*th2);
                         *d2 = depth2.unwrap_or(*d2);
                         if let Some(s) = new_start {
@@ -857,7 +1061,9 @@ impl App {
                         }
                     }
                     FeatureKind::Fillet { radius: r, .. } => *r = radius.unwrap_or(*r),
-                    FeatureKind::Chamfer { distance: d, .. } => *d = distance.or(radius).unwrap_or(*d),
+                    FeatureKind::Chamfer { distance: d, .. } => {
+                        *d = distance.or(radius).unwrap_or(*d)
+                    }
                     FeatureKind::Sketch(_)
                     | FeatureKind::Plane(_)
                     | FeatureKind::Boolean { .. }
@@ -925,7 +1131,15 @@ impl App {
                 self.api_sync();
                 Ok(self.api_feature_result(id))
             }
-            ApiCommand::Sweep { sketch, path_sketch, path_shape, frenet, cut, separate, name } => {
+            ApiCommand::Sweep {
+                sketch,
+                path_sketch,
+                path_shape,
+                frenet,
+                cut,
+                separate,
+                name,
+            } => {
                 if self.part.sketch(sketch).is_none() {
                     return Err(format!("эскиз {sketch} не найден"));
                 }
@@ -969,7 +1183,11 @@ impl App {
                     let at = |k: u32| {
                         let o = k as usize * 7;
                         (
-                            DVec3::new(self.mesh.vertices[o] as f64, self.mesh.vertices[o + 1] as f64, self.mesh.vertices[o + 2] as f64),
+                            DVec3::new(
+                                self.mesh.vertices[o] as f64,
+                                self.mesh.vertices[o + 1] as f64,
+                                self.mesh.vertices[o + 2] as f64,
+                            ),
                             self.mesh.vertices[o + 6] as usize,
                         )
                     };
@@ -1021,7 +1239,11 @@ impl App {
                 match faces {
                     Some(list) => {
                         for i in list {
-                            let f = self.mesh.faces.get(i).ok_or_else(|| format!("грани {i} нет"))?;
+                            let f = self
+                                .mesh
+                                .faces
+                                .get(i)
+                                .ok_or_else(|| format!("грани {i} нет"))?;
                             self.part.set_face_color(f.origin, f.normal, rgb);
                             if let Some(g) = glow {
                                 self.part.set_face_glow(f.origin, f.normal, Some(g));
@@ -1044,7 +1266,11 @@ impl App {
                     Some(list) => {
                         let own = (m != self.part.material).then_some(m);
                         for i in list {
-                            let f = self.mesh.faces.get(i).ok_or_else(|| format!("грани {i} нет"))?;
+                            let f = self
+                                .mesh
+                                .faces
+                                .get(i)
+                                .ok_or_else(|| format!("грани {i} нет"))?;
                             self.part.set_face_material(f.origin, f.normal, own);
                         }
                     }

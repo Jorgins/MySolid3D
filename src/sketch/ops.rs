@@ -76,8 +76,17 @@ impl Default for OpParams {
 }
 
 /// Выполняет операцию над фигурой `index` в эскизе. Возвращает номер новой фигуры для выбора и сообщение.
-pub fn apply_sketch_op(sketch: &mut Sketch, index: usize, kind: OpKind, p: &OpParams) -> Result<(Option<usize>, String), String> {
-    let center = sketch.shapes.get(index).ok_or("фигура не найдена")?.center();
+pub fn apply_sketch_op(
+    sketch: &mut Sketch,
+    index: usize,
+    kind: OpKind,
+    p: &OpParams,
+) -> Result<(Option<usize>, String), String> {
+    let center = sketch
+        .shapes
+        .get(index)
+        .ok_or("фигура не найдена")?
+        .center();
     let pivot = if p.about_origin { DVec2::ZERO } else { center };
     let added = |sketch: &Sketch| Some(sketch.shapes.len() - 1);
     let done = |sel: Option<usize>| Ok((sel, "Готово".to_string()));
@@ -122,7 +131,12 @@ pub fn apply_sketch_op(sketch: &mut Sketch, index: usize, kind: OpKind, p: &OpPa
             if p.corners.is_empty() {
                 return Err("Отметьте щелчком вершины фигуры, которые нужно обработать".into());
             }
-            let n = sketch.round_corner_set(index, &p.corners, p.size, kind == OpKind::CornerChamfer)?;
+            let n = sketch.round_corner_set(
+                index,
+                &p.corners,
+                p.size,
+                kind == OpKind::CornerChamfer,
+            )?;
             Ok((None, format!("Обработано углов: {n}")))
         }
         OpKind::PatternGrid => {
@@ -158,7 +172,13 @@ pub fn shape_snap_points(s: &SketchShape) -> Vec<DVec2> {
         }
         SketchShape::Circle { cx, cy, r } => {
             let c = DVec2::new(*cx, *cy);
-            vec![c, c + DVec2::new(*r, 0.0), c - DVec2::new(*r, 0.0), c + DVec2::new(0.0, *r), c - DVec2::new(0.0, *r)]
+            vec![
+                c,
+                c + DVec2::new(*r, 0.0),
+                c - DVec2::new(*r, 0.0),
+                c + DVec2::new(0.0, *r),
+                c - DVec2::new(0.0, *r),
+            ]
         }
         SketchShape::Path { points, closed } => {
             let n = points.len();

@@ -2,3 +2,6 @@
 in/
 __pycache__/
 *.pyc
+
+sldprt_research/in/
+sldprt_research/out*/

@@ -112,7 +112,8 @@ static SERVER_LOCKS: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 struct IStreamVtbl {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
     Read: unsafe extern "system" fn(*mut c_void, *mut u8, u32, *mut u32) -> HRESULT,
@@ -203,7 +204,8 @@ fn extract_thumbnail_png(ms3d_bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn png_to_hbitmap(png: &[u8], cx: u32) -> Result<HBITMAP, HRESULT> {
-    let img = image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|_| E_FAIL)?;
+    let img =
+        image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|_| E_FAIL)?;
     let size = cx.clamp(16, 1024);
     let rgba = if img.width() == size && img.height() == size {
         img.to_rgba8()
@@ -230,7 +232,16 @@ fn png_to_hbitmap(png: &[u8], cx: u32) -> Result<HBITMAP, HRESULT> {
         bmiColors: [0],
     };
     let mut bits_ptr: *mut u8 = ptr::null_mut();
-    let hbmp = unsafe { CreateDIBSection(ptr::null_mut(), &bmi, 0 /* DIB_RGB_COLORS */, &mut bits_ptr, ptr::null_mut(), 0) };
+    let hbmp = unsafe {
+        CreateDIBSection(
+            ptr::null_mut(),
+            &bmi,
+            0, /* DIB_RGB_COLORS */
+            &mut bits_ptr,
+            ptr::null_mut(),
+            0,
+        )
+    };
     if hbmp.is_null() || bits_ptr.is_null() {
         return Err(E_OUTOFMEMORY);
     }
@@ -250,7 +261,8 @@ fn png_to_hbitmap(png: &[u8], cx: u32) -> Result<HBITMAP, HRESULT> {
 
 #[repr(C)]
 struct IThumbnailProviderVtbl {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
     GetThumbnail: unsafe extern "system" fn(*mut c_void, u32, *mut HBITMAP, *mut u32) -> HRESULT,
@@ -258,7 +270,8 @@ struct IThumbnailProviderVtbl {
 
 #[repr(C)]
 struct IInitializeWithStreamVtbl {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
     Initialize: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) -> HRESULT,
@@ -329,7 +342,11 @@ unsafe fn release_impl(obj: *mut ThumbObject) -> u32 {
     left
 }
 
-unsafe extern "system" fn thumb_qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn thumb_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
     qi_impl(this as *mut ThumbObject, riid, ppv)
 }
 
@@ -374,7 +391,11 @@ unsafe fn obj_from_stream_iface(this: *mut c_void) -> *mut ThumbObject {
     (this as *mut u8).sub(offset_of!(ThumbObject, vtbl_stream)) as *mut ThumbObject
 }
 
-unsafe extern "system" fn stream_qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn stream_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
     qi_impl(obj_from_stream_iface(this), riid, ppv)
 }
 
@@ -386,7 +407,11 @@ unsafe extern "system" fn stream_release(this: *mut c_void) -> u32 {
     release_impl(obj_from_stream_iface(this))
 }
 
-unsafe extern "system" fn stream_initialize(this: *mut c_void, pstream: *mut c_void, _grf_mode: u32) -> HRESULT {
+unsafe extern "system" fn stream_initialize(
+    this: *mut c_void,
+    pstream: *mut c_void,
+    _grf_mode: u32,
+) -> HRESULT {
     let obj = &*obj_from_stream_iface(this);
     let data = match read_all_stream(pstream) {
         Ok(d) => d,
@@ -402,10 +427,16 @@ unsafe extern "system" fn stream_initialize(this: *mut c_void, pstream: *mut c_v
 
 #[repr(C)]
 struct IClassFactoryVtbl {
-    QueryInterface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    QueryInterface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     AddRef: unsafe extern "system" fn(*mut c_void) -> u32,
     Release: unsafe extern "system" fn(*mut c_void) -> u32,
-    CreateInstance: unsafe extern "system" fn(*mut c_void, *mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    CreateInstance: unsafe extern "system" fn(
+        *mut c_void,
+        *mut c_void,
+        *const GUID,
+        *mut *mut c_void,
+    ) -> HRESULT,
     LockServer: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
 }
 
@@ -424,9 +455,15 @@ static CLASS_FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
     LockServer: cf_lock_server,
 };
 
-static CLASS_FACTORY: ClassFactory = ClassFactory { vtbl: &CLASS_FACTORY_VTBL };
+static CLASS_FACTORY: ClassFactory = ClassFactory {
+    vtbl: &CLASS_FACTORY_VTBL,
+};
 
-unsafe extern "system" fn cf_qi(this: *mut c_void, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+unsafe extern "system" fn cf_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
     if ppv.is_null() || riid.is_null() {
         return E_INVALIDARG;
     }
@@ -487,7 +524,11 @@ pub unsafe extern "system" fn DllGetClassObject(
     if *rclsid != CLSID_MYSOLID3D_THUMB {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
-    cf_qi(&CLASS_FACTORY as *const ClassFactory as *mut c_void, riid, ppv)
+    cf_qi(
+        &CLASS_FACTORY as *const ClassFactory as *mut c_void,
+        riid,
+        ppv,
+    )
 }
 
 #[no_mangle]
@@ -540,19 +581,35 @@ mod tests {
                 | (ch.get(2).copied().unwrap_or(0) as u32);
             b64.push(B64[((v >> 18) & 63) as usize] as char);
             b64.push(B64[((v >> 12) & 63) as usize] as char);
-            b64.push(if ch.len() > 1 { B64[((v >> 6) & 63) as usize] as char } else { '=' });
-            b64.push(if ch.len() > 2 { B64[(v & 63) as usize] as char } else { '=' });
+            b64.push(if ch.len() > 1 {
+                B64[((v >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if ch.len() > 2 {
+                B64[(v & 63) as usize] as char
+            } else {
+                '='
+            });
         }
         let json = format!(r#"{{"features":[],"thumbnail_png":"{b64}"}}"#);
 
         unsafe {
             let mut factory: *mut c_void = ptr::null_mut();
-            assert_eq!(DllGetClassObject(&CLSID_MYSOLID3D_THUMB, &IID_ICLASS_FACTORY, &mut factory), S_OK);
+            assert_eq!(
+                DllGetClassObject(&CLSID_MYSOLID3D_THUMB, &IID_ICLASS_FACTORY, &mut factory),
+                S_OK
+            );
             let cf = &*(factory as *const ClassFactory);
 
             let mut init_stream: *mut c_void = ptr::null_mut();
             assert_eq!(
-                ((*cf.vtbl).CreateInstance)(factory, ptr::null_mut(), &IID_IINITIALIZE_WITH_STREAM, &mut init_stream),
+                ((*cf.vtbl).CreateInstance)(
+                    factory,
+                    ptr::null_mut(),
+                    &IID_IINITIALIZE_WITH_STREAM,
+                    &mut init_stream
+                ),
                 S_OK
             );
             let stream_vtbl = &**(init_stream as *const *const IInitializeWithStreamVtbl);
@@ -564,18 +621,32 @@ mod tests {
 
             let mut thumb_prov: *mut c_void = ptr::null_mut();
             assert_eq!(
-                (stream_vtbl.QueryInterface)(init_stream, &IID_ITHUMBNAIL_PROVIDER, &mut thumb_prov),
+                (stream_vtbl.QueryInterface)(
+                    init_stream,
+                    &IID_ITHUMBNAIL_PROVIDER,
+                    &mut thumb_prov
+                ),
                 S_OK
             );
             let tp_vtbl = &**(thumb_prov as *const *const IThumbnailProviderVtbl);
             let mut hbmp: HBITMAP = ptr::null_mut();
             let mut alpha = 0u32;
-            assert_eq!((tp_vtbl.GetThumbnail)(thumb_prov, 96, &mut hbmp, &mut alpha), S_OK);
+            assert_eq!(
+                (tp_vtbl.GetThumbnail)(thumb_prov, 96, &mut hbmp, &mut alpha),
+                S_OK
+            );
             assert_eq!(alpha, WTSAT_ARGB);
             assert!(!hbmp.is_null());
 
             let mut bm: BITMAP = std::mem::zeroed();
-            assert_ne!(GetObjectW(hbmp, std::mem::size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut c_void), 0);
+            assert_ne!(
+                GetObjectW(
+                    hbmp,
+                    std::mem::size_of::<BITMAP>() as i32,
+                    &mut bm as *mut _ as *mut c_void
+                ),
+                0
+            );
             assert_eq!((bm.bmWidth, bm.bmHeight, bm.bmBitsPixel), (96, 96, 32));
             DeleteObject(hbmp);
 

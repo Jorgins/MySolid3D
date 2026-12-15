@@ -18,6 +18,8 @@ glam = { version = "0.24", features = ["serde"] }
 eframe = { version = "0.37", default-features = false, features = ["glow", "default_fonts"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Распаковка потоков контейнера SolidWorks (raw DEFLATE и zlib)
+flate2 = "1.1"
 rfd = "0.15"
 # Чтение картинок-подложек эскиза (PNG, JPEG)
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

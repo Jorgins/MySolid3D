@@ -23,9 +23,21 @@ pub struct Plane {
 }
 
 impl Plane {
-    pub const TOP: Plane = Plane { origin: DVec3::ZERO, x: DVec3::X, y: DVec3::Y };
-    pub const FRONT: Plane = Plane { origin: DVec3::ZERO, x: DVec3::X, y: DVec3::Z };
-    pub const RIGHT: Plane = Plane { origin: DVec3::ZERO, x: DVec3::Y, y: DVec3::Z };
+    pub const TOP: Plane = Plane {
+        origin: DVec3::ZERO,
+        x: DVec3::X,
+        y: DVec3::Y,
+    };
+    pub const FRONT: Plane = Plane {
+        origin: DVec3::ZERO,
+        x: DVec3::X,
+        y: DVec3::Z,
+    };
+    pub const RIGHT: Plane = Plane {
+        origin: DVec3::ZERO,
+        x: DVec3::Y,
+        y: DVec3::Z,
+    };
 
     pub fn normal(&self) -> DVec3 {
         self.x.cross(self.y)
@@ -33,7 +45,11 @@ impl Plane {
 
     pub fn from_normal(origin: DVec3, normal: DVec3) -> Plane {
         let n = normal.normalize();
-        let x = if n.z.abs() > 0.999 { DVec3::X } else { DVec3::Z.cross(n).normalize() };
+        let x = if n.z.abs() > 0.999 {
+            DVec3::X
+        } else {
+            DVec3::Z.cross(n).normalize()
+        };
         let y = n.cross(x).normalize();
         Plane { origin, x, y }
     }
@@ -48,7 +64,10 @@ impl Plane {
     }
 
     pub fn shifted(&self, along_normal: f64) -> Plane {
-        Plane { origin: self.origin + self.normal() * along_normal, ..*self }
+        Plane {
+            origin: self.origin + self.normal() * along_normal,
+            ..*self
+        }
     }
 }
 
@@ -89,7 +108,12 @@ impl PartialEq for PathPoint {
 
 impl PathPoint {
     pub fn new(p: DVec2) -> Self {
-        Self { id: 0, x: p.x, y: p.y, ..Default::default() }
+        Self {
+            id: 0,
+            x: p.x,
+            y: p.y,
+            ..Default::default()
+        }
     }
 
     pub fn pos(&self) -> DVec2 {
@@ -174,7 +198,14 @@ pub fn cubic_eval(p0: DVec2, p1: DVec2, p2: DVec2, p3: DVec2, t: f64) -> DVec2 {
 }
 
 /// Добавляет в `out` точки кубической кривой Безье `p0 → p3` (без `p0`, включая `p3`).
-pub fn cubic_points(p0: DVec2, p1: DVec2, p2: DVec2, p3: DVec2, steps: usize, out: &mut Vec<DVec2>) {
+pub fn cubic_points(
+    p0: DVec2,
+    p1: DVec2,
+    p2: DVec2,
+    p3: DVec2,
+    steps: usize,
+    out: &mut Vec<DVec2>,
+) {
     let steps = steps.max(4);
     for i in 1..steps {
         out.push(cubic_eval(p0, p1, p2, p3, i as f64 / steps as f64));
@@ -196,7 +227,11 @@ pub(crate) fn point_in_polygon(poly: &[DVec2], p: DVec2) -> bool {
 pub(crate) fn segment_distance(a: DVec2, b: DVec2, p: DVec2) -> f64 {
     let d = b - a;
     let len2 = d.length_squared();
-    let t = if len2 < 1e-18 { 0.0 } else { ((p - a).dot(d) / len2).clamp(0.0, 1.0) };
+    let t = if len2 < 1e-18 {
+        0.0
+    } else {
+        ((p - a).dot(d) / len2).clamp(0.0, 1.0)
+    };
     (a + d * t - p).length()
 }
 
@@ -204,16 +239,29 @@ pub(crate) fn segments_cross(a: DVec2, b: DVec2, c: DVec2, d: DVec2) -> bool {
     let side = |p: DVec2, q: DVec2, r: DVec2| (q - p).perp_dot(r - p);
     let (d1, d2, d3, d4) = (side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d));
     let eps = 1e-9;
-    ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps)) && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
+    ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
+        && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SketchShape {
     /// `x`, `y` — левый нижний угол.
-    Rect { x: f64, y: f64, w: f64, h: f64 },
-    Circle { cx: f64, cy: f64, r: f64 },
+    Rect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    },
+    Circle {
+        cx: f64,
+        cy: f64,
+        r: f64,
+    },
     /// Контур из отрезков и дуг.
-    Path { points: Vec<PathPoint>, closed: bool },
+    Path {
+        points: Vec<PathPoint>,
+        closed: bool,
+    },
 }
 
 impl SketchShape {
@@ -235,19 +283,36 @@ impl SketchShape {
         let s1 = end_deg.to_radians();
         let sweep = if ccw {
             let d = (s1 - s0).rem_euclid(std::f64::consts::TAU);
-            if d < 1e-6 { std::f64::consts::TAU } else { d }
+            if d < 1e-6 {
+                std::f64::consts::TAU
+            } else {
+                d
+            }
         } else {
             let d = (s0 - s1).rem_euclid(std::f64::consts::TAU);
             -if d < 1e-6 { std::f64::consts::TAU } else { d }
         };
         if (sweep.abs() - std::f64::consts::TAU).abs() < 1e-4 {
-            return Ok(Self::Circle { cx: center.x, cy: center.y, r: radius });
+            return Ok(Self::Circle {
+                cx: center.x,
+                cy: center.y,
+                r: radius,
+            });
         }
         let a = center + DVec2::new(s0.cos(), s0.sin()) * radius;
         let b = center + DVec2::new((s0 + sweep).cos(), (s0 + sweep).sin()) * radius;
         let bulge = (sweep / 4.0).tan();
         Ok(Self::Path {
-            points: vec![PathPoint { id: 0, x: a.x, y: a.y, bulge, ..Default::default() }, PathPoint::new(b)],
+            points: vec![
+                PathPoint {
+                    id: 0,
+                    x: a.x,
+                    y: a.y,
+                    bulge,
+                    ..Default::default()
+                },
+                PathPoint::new(b),
+            ],
             closed: false,
         })
     }
@@ -263,7 +328,9 @@ impl SketchShape {
     pub fn points(&self) -> Vec<DVec2> {
         match self {
             SketchShape::Rect { x, y, w, h } => {
-                [(*x, *y), (x + w, *y), (x + w, y + h), (*x, y + h)].map(|(px, py)| DVec2::new(px, py)).to_vec()
+                [(*x, *y), (x + w, *y), (x + w, y + h), (*x, y + h)]
+                    .map(|(px, py)| DVec2::new(px, py))
+                    .to_vec()
             }
             SketchShape::Circle { cx, cy, .. } => vec![DVec2::new(*cx, *cy)],
             SketchShape::Path { points, .. } => points.iter().map(PathPoint::pos).collect(),
@@ -282,14 +349,23 @@ impl SketchShape {
                 let a = &points[i];
                 let b = &points[(i + 1) % n];
                 if is_bezier_seg(a, b) {
-                    cubic_points(a.pos(), a.pos() + a.out_handle(), b.pos() + b.in_handle(), b.pos(), 24, out);
+                    cubic_points(
+                        a.pos(),
+                        a.pos() + a.out_handle(),
+                        b.pos() + b.in_handle(),
+                        b.pos(),
+                        24,
+                        out,
+                    );
                 } else {
                     segment_points(a.pos(), b.pos(), a.bulge, out);
                 }
                 true
             }
             _ => {
-                let Some((a, b, bulge)) = self.segment(i) else { return false };
+                let Some((a, b, bulge)) = self.segment(i) else {
+                    return false;
+                };
                 segment_points(a, b, bulge, out);
                 true
             }
@@ -364,16 +440,27 @@ impl SketchShape {
     pub fn make_path(&mut self) {
         if matches!(self, SketchShape::Rect { .. }) {
             let points = self.points().into_iter().map(PathPoint::new).collect();
-            *self = SketchShape::Path { points, closed: true };
+            *self = SketchShape::Path {
+                points,
+                closed: true,
+            };
         }
     }
 
     /// Центр габаритного прямоугольника фигуры.
     pub fn center(&self) -> DVec2 {
         let outline = self.outline();
-        let lo = outline.iter().fold(DVec2::splat(f64::INFINITY), |a, b| a.min(*b));
-        let hi = outline.iter().fold(DVec2::splat(f64::NEG_INFINITY), |a, b| a.max(*b));
-        if outline.is_empty() { DVec2::ZERO } else { (lo + hi) * 0.5 }
+        let lo = outline
+            .iter()
+            .fold(DVec2::splat(f64::INFINITY), |a, b| a.min(*b));
+        let hi = outline
+            .iter()
+            .fold(DVec2::splat(f64::NEG_INFINITY), |a, b| a.max(*b));
+        if outline.is_empty() {
+            DVec2::ZERO
+        } else {
+            (lo + hi) * 0.5
+        }
     }
 
     /// Поворот вокруг точки `pivot` на `angle` радиан (против часовой стрелки).
@@ -467,13 +554,22 @@ impl SketchShape {
                 if w < MIN_SIZE || h < MIN_SIZE {
                     return Err(SMALL.into());
                 }
-                Ok(SketchShape::Rect { x: x - distance, y: y - distance, w, h })
+                Ok(SketchShape::Rect {
+                    x: x - distance,
+                    y: y - distance,
+                    w,
+                    h,
+                })
             }
             SketchShape::Circle { cx, cy, r } => {
                 if r + distance < MIN_SIZE {
                     return Err(SMALL.into());
                 }
-                Ok(SketchShape::Circle { cx: *cx, cy: *cy, r: r + distance })
+                Ok(SketchShape::Circle {
+                    cx: *cx,
+                    cy: *cy,
+                    r: r + distance,
+                })
             }
             SketchShape::Path { points, closed } => {
                 let n = points.len();
@@ -487,7 +583,8 @@ impl SketchShape {
                 // Смещённые концы каждого сегмента.
                 let mut ends = Vec::with_capacity(n);
                 for i in 0..n {
-                    let (a, b, bulge) = (points[i].pos(), points[(i + 1) % n].pos(), points[i].bulge);
+                    let (a, b, bulge) =
+                        (points[i].pos(), points[(i + 1) % n].pos(), points[i].bulge);
                     let chord = b - a;
                     if chord.length() < 1e-9 {
                         return Err("в контуре есть совпадающие точки".into());
@@ -502,7 +599,10 @@ impl SketchShape {
                         if grown < MIN_SIZE {
                             return Err("дуга контура при таком смещении исчезает".into());
                         }
-                        ends.push((center + (a - center) * (grown / radius), center + (b - center) * (grown / radius)));
+                        ends.push((
+                            center + (a - center) * (grown / radius),
+                            center + (b - center) * (grown / radius),
+                        ));
                     }
                 }
                 let mut out = Vec::with_capacity(n);
@@ -536,7 +636,10 @@ impl SketchShape {
                     let was = points[(i + 1) % n].pos() - points[i].pos();
                     (out[(i + 1) % n].pos() - out[i].pos()).dot(was) <= 1e-9
                 });
-                let shape = SketchShape::Path { points: out, closed: true };
+                let shape = SketchShape::Path {
+                    points: out,
+                    closed: true,
+                };
                 if flipped || shape.self_intersects() {
                     return Err(SMALL.into());
                 }
@@ -547,7 +650,12 @@ impl SketchShape {
 
     /// Скругляет (`chamfer == false`) или срезает фаской угол контура в точке `vertex`;
     /// без точки — все углы, где это возможно. Возвращает число обработанных углов.
-    pub fn round_corners(&mut self, vertex: Option<usize>, size: f64, chamfer: bool) -> Result<usize, String> {
+    pub fn round_corners(
+        &mut self,
+        vertex: Option<usize>,
+        size: f64,
+        chamfer: bool,
+    ) -> Result<usize, String> {
         if size < MIN_SIZE {
             return Err("размер должен быть больше нуля".into());
         }
@@ -555,7 +663,9 @@ impl SketchShape {
             return Err("у окружности нет углов".into());
         }
         self.make_path();
-        let SketchShape::Path { points, closed } = self else { unreachable!() };
+        let SketchShape::Path { points, closed } = self else {
+            unreachable!()
+        };
         let closed = *closed;
         let corner = |points: &mut Vec<PathPoint>, i: usize| -> Result<(), String> {
             let n = points.len();
@@ -578,7 +688,11 @@ impl SketchShape {
                 return Err("в этой точке нет угла".into());
             }
             // Отступ от вершины вдоль каждой стороны.
-            let cut = if chamfer { size } else { size / (angle / 2.0).tan() };
+            let cut = if chamfer {
+                size
+            } else {
+                size / (angle / 2.0).tan()
+            };
             if cut > len1 - MIN_SIZE || cut > len2 - MIN_SIZE {
                 return Err("размер не помещается на сторонах угла".into());
             }
@@ -587,7 +701,9 @@ impl SketchShape {
                 0.0
             } else {
                 // Дуга поворачивает в ту же сторону, что и контур в этом углу.
-                ((std::f64::consts::PI - angle) / 4.0).tan().copysign((-u1).perp_dot(u2))
+                ((std::f64::consts::PI - angle) / 4.0)
+                    .tan()
+                    .copysign((-u1).perp_dot(u2))
             };
             points[i] = PathPoint {
                 id: 0,
@@ -604,7 +720,10 @@ impl SketchShape {
             Some(i) if i < points.len() => corner(points, i).map(|()| 1),
             Some(_) => Err("точка контура не найдена".into()),
             None => {
-                let done = (0..points.len()).rev().filter(|&i| corner(points, i).is_ok()).count();
+                let done = (0..points.len())
+                    .rev()
+                    .filter(|&i| corner(points, i).is_ok())
+                    .count();
                 if done == 0 {
                     return Err("подходящих углов нет или размер слишком велик".into());
                 }
@@ -629,14 +748,27 @@ impl SketchShape {
                 .collect(),
             SketchShape::Path { points, closed } => {
                 let mut out = Vec::new();
-                let Some(first) = points.first() else { return out };
+                let Some(first) = points.first() else {
+                    return out;
+                };
                 out.push(first.pos());
-                let count = if *closed { points.len() } else { points.len() - 1 };
+                let count = if *closed {
+                    points.len()
+                } else {
+                    points.len() - 1
+                };
                 for i in 0..count {
                     let a = &points[i];
                     let b = &points[(i + 1) % points.len()];
                     if is_bezier_seg(a, b) {
-                        cubic_points(a.pos(), a.pos() + a.out_handle(), b.pos() + b.in_handle(), b.pos(), 24, &mut out);
+                        cubic_points(
+                            a.pos(),
+                            a.pos() + a.out_handle(),
+                            b.pos() + b.in_handle(),
+                            b.pos(),
+                            24,
+                            &mut out,
+                        );
                     } else {
                         segment_points(a.pos(), b.pos(), a.bulge, &mut out);
                     }
@@ -693,7 +825,10 @@ impl SketchShape {
         match o.len() {
             0 => f64::INFINITY,
             1 => (o[0] - p).length(),
-            _ => o.windows(2).map(|w| segment_distance(w[0], w[1], p)).fold(f64::INFINITY, f64::min),
+            _ => o
+                .windows(2)
+                .map(|w| segment_distance(w[0], w[1], p))
+                .fold(f64::INFINITY, f64::min),
         }
     }
 
@@ -722,7 +857,8 @@ impl SketchShape {
                 if n < 2 || (n == 2 && points.iter().all(|p| p.bulge == 0.0)) {
                     return Err("в контуре слишком мало сегментов".into());
                 }
-                if (0..n).any(|i| (points[i].pos() - points[(i + 1) % n].pos()).length() < MIN_SIZE) {
+                if (0..n).any(|i| (points[i].pos() - points[(i + 1) % n].pos()).length() < MIN_SIZE)
+                {
                     return Err("в контуре есть совпадающие точки".into());
                 }
                 if self.self_intersects() {

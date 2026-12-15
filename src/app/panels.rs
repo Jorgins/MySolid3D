@@ -1,11 +1,12 @@
 //! Панели интерфейса: верхняя панель инструментов, дерево построения, свойства и диалоговые окна.
 
 use super::{
-    drag_value, eye_button, fmt_mm, icon_text_button, mm, name_cell, palette_button, regions_ui, tool_button, App,
-    Selection, ERROR_COLOR, PLANE_NAMES, SELECT_COLOR, SKETCH_COLOR,
+    drag_value, eye_button, fmt_mm, icon_text_button, mm, name_cell, palette_button, regions_ui,
+    tool_button, App, Selection, ERROR_COLOR, PLANE_NAMES, SELECT_COLOR, SKETCH_COLOR,
 };
 use crate::model::{
-    BooleanOp, ExtrudeStart, Feature, FeatureKind, HelixAxis, HelixMode, Part, Plane, RevolveAxis, TreeItem, MIN_SIZE,
+    BooleanOp, ExtrudeStart, Feature, FeatureKind, HelixAxis, HelixMode, Part, Plane, RevolveAxis,
+    TreeItem, MIN_SIZE,
 };
 use crate::render::RenderMode;
 use crate::sketch::{apply_sketch_op, OpKind, OpParams};
@@ -41,7 +42,9 @@ fn extrude_start_ui(
             }
             1 => {
                 *pick_vertex = None;
-                let seed = sketch_plane.and_then(|pl| start.resolve_offset(&pl).ok()).unwrap_or(0.0);
+                let seed = sketch_plane
+                    .and_then(|pl| start.resolve_offset(&pl).ok())
+                    .unwrap_or(0.0);
                 ExtrudeStart::Offset(seed)
             }
             _ => {
@@ -57,9 +60,20 @@ fn extrude_start_ui(
             ui.horizontal(|ui| {
                 ui.label("Смещение");
                 changed |= ui
-                    .add(drag_value(off).speed(0.25).range(-1.0e4..=1.0e4).max_decimals(1).suffix(" мм"))
+                    .add(
+                        drag_value(off)
+                            .speed(0.25)
+                            .range(-1.0e4..=1.0e4)
+                            .max_decimals(1)
+                            .suffix(" мм"),
+                    )
                     .changed();
-                if off.abs() > 1e-4 && ui.small_button("⇄").on_hover_text("В обратную сторону").clicked() {
+                if off.abs() > 1e-4
+                    && ui
+                        .small_button("⇄")
+                        .on_hover_text("В обратную сторону")
+                        .clicked()
+                {
                     *off = -*off;
                     changed = true;
                 }
@@ -69,9 +83,19 @@ fn extrude_start_ui(
             let picking = *pick_vertex == Some(feature_id);
             if let Some(p) = *pt {
                 let off_txt = sketch_plane
-                    .map(|pl| format!(" (смещение {} мм)", fmt_mm((p - pl.origin).dot(pl.normal()))))
+                    .map(|pl| {
+                        format!(
+                            " (смещение {} мм)",
+                            fmt_mm((p - pl.origin).dot(pl.normal()))
+                        )
+                    })
                     .unwrap_or_default();
-                ui.weak(format!("Вершина ({}; {}; {}){off_txt}", fmt_mm(p.x), fmt_mm(p.y), fmt_mm(p.z)));
+                ui.weak(format!(
+                    "Вершина ({}; {}; {}){off_txt}",
+                    fmt_mm(p.x),
+                    fmt_mm(p.y),
+                    fmt_mm(p.z)
+                ));
             }
             ui.horizontal(|ui| {
                 let btn_text = if picking {
@@ -139,10 +163,20 @@ impl App {
         if tool_button(ui, &self.icons.open_file, "Открыть деталь…", false) {
             self.open();
         }
-        if tool_button(ui, &self.icons.save_file, "Сохранить в текущий файл (Ctrl+S)", false) {
+        if tool_button(
+            ui,
+            &self.icons.save_file,
+            "Сохранить в текущий файл (Ctrl+S)",
+            false,
+        ) {
             self.save();
         }
-        if tool_button(ui, &self.icons.save_as, "Сохранить как… (Ctrl+Shift+S)", false) {
+        if tool_button(
+            ui,
+            &self.icons.save_as,
+            "Сохранить как… (Ctrl+Shift+S)",
+            false,
+        ) {
             self.save_as();
         }
         ui.menu_button("Файл", |ui| {
@@ -215,7 +249,12 @@ impl App {
             }
         });
         ui.separator();
-        if tool_button(ui, &self.icons.sketch, "Эскиз: новый эскиз на выбранной плоскости или плоской грани", false) {
+        if tool_button(
+            ui,
+            &self.icons.sketch,
+            "Эскиз: новый эскиз на выбранной плоскости или плоской грани",
+            false,
+        ) {
             self.start_sketch();
         }
         let plane_on = self.plane_create.is_some();
@@ -225,15 +264,25 @@ impl App {
             "Вспомогательная плоскость: задайте 3 точки или 1 точку и прямую линию в 3D-виде",
             plane_on,
         ) {
-            self.plane_create = if plane_on { None } else { Some(super::PlaneCreate::default()) };
+            self.plane_create = if plane_on {
+                None
+            } else {
+                Some(super::PlaneCreate::default())
+            };
             if self.plane_create.is_some() {
                 self.pick_extrude_vertex = None;
-                self.status = "Выберите в 3D-виде 3 точки ИЛИ точку и прямую линию (ребро/отрезок)".into();
+                self.status =
+                    "Выберите в 3D-виде 3 точки ИЛИ точку и прямую линию (ребро/отрезок)".into();
             } else {
                 self.status.clear();
             }
         }
-        if tool_button(ui, &self.icons.extrude_boss, "Бобышка-вытянуть: вытянуть эскиз в тело", false) {
+        if tool_button(
+            ui,
+            &self.icons.extrude_boss,
+            "Бобышка-вытянуть: вытянуть эскиз в тело",
+            false,
+        ) {
             self.add_extrude(false);
         }
         if tool_button(
@@ -260,13 +309,20 @@ impl App {
         ) {
             self.add_sweep();
         }
-        if tool_button(ui, &self.icons.extrude_cut, "Вырез-вытянуть: вырезать эскизом из тела", false) {
+        if tool_button(
+            ui,
+            &self.icons.extrude_cut,
+            "Вырез-вытянуть: вырезать эскизом из тела",
+            false,
+        ) {
             self.add_extrude(true);
         }
-        if tool_button(ui, &self.icons.fillet, "Скругление выбранных рёбер", false) {
+        if tool_button(ui, &self.icons.fillet, "Скругление выбранных рёбер", false)
+        {
             self.add_edge_feature(false);
         }
-        if tool_button(ui, &self.icons.chamfer, "Фаска на выбранных рёбрах", false) {
+        if tool_button(ui, &self.icons.chamfer, "Фаска на выбранных рёбрах", false)
+        {
             self.add_edge_feature(true);
         }
         ui.separator();
@@ -302,13 +358,19 @@ impl App {
 
     fn sketch_tools(&mut self, ui: &mut egui::Ui) {
         let icons = &self.icons;
-        let Some(edit) = self.sketch.as_mut() else { return };
+        let Some(edit) = self.sketch.as_mut() else {
+            return;
+        };
         let mut add_image = false;
         ui.strong("Эскиз");
 
         macro_rules! tool {
             ($tool:expr, $icon:ident, $tip:expr) => {
                 if tool_button(ui, &icons.$icon, $tip, edit.tool == $tool) {
+                    if edit.tool != $tool {
+                        edit.stop_chain();
+                        edit.stop_arc_center();
+                    }
                     edit.tool = $tool;
                 }
             };
@@ -320,8 +382,16 @@ impl App {
              Щёлкните по вершине, чтобы отметить её: потом за неё тянется вся фигура, а за другую вершину \
              меняется размер фигуры — отмеченная вершина остаётся на месте (Shift — пропорционально)."
         );
-        tool!(super::sketch_ui::Tool::Line, line, "Линия: щелчками задавайте точки контура; щелчок по первой точке замыкает его");
-        tool!(super::sketch_ui::Tool::Arc, arc, "Дуга по 3 точкам: щелчок — конец дуги, второй щелчок — точка на дуге");
+        tool!(
+            super::sketch_ui::Tool::Line,
+            line,
+            "Линия: щелчками рисуйте последовательные отрезки (каждый редактируется и удаляется отдельно); Enter/Esc — завершить, Backspace — отменить последний"
+        );
+        tool!(
+            super::sketch_ui::Tool::Arc,
+            arc,
+            "Дуга по 3 точкам: щелчок — конец дуги, второй щелчок — точка на дуге"
+        );
         tool!(
             super::sketch_ui::Tool::ArcCenter,
             arc_center,
@@ -334,8 +404,16 @@ impl App {
              Щелчок — острый угол, протяжка — гладкие коллинеарные векторы, Alt+протяжка — векторы под углом.\n\
              Двойной щелчок / Enter / Esc завершает линию, щелчок по первой точке замыкает контур."
         );
-        tool!(super::sketch_ui::Tool::Rect, rect, "Прямоугольник: протяжкой от угла до угла");
-        tool!(super::sketch_ui::Tool::Circle, circle, "Окружность: протяжкой от центра");
+        tool!(
+            super::sketch_ui::Tool::Rect,
+            rect,
+            "Прямоугольник: протяжкой от угла до угла"
+        );
+        tool!(
+            super::sketch_ui::Tool::Circle,
+            circle,
+            "Окружность: протяжкой от центра"
+        );
         if tool_button(
             ui,
             &icons.trim,
@@ -390,12 +468,30 @@ impl App {
         op!(OpKind::Mirror, mirror, "Зеркальное отражение");
         op!(OpKind::Copy, copy, "Копия со сдвигом");
         op!(OpKind::Offset, offset, "Смещение контура наружу или внутрь");
-        op!(OpKind::CornerFillet, corner_fillet, "Скругление углов контура");
-        op!(OpKind::CornerChamfer, corner_chamfer, "Фаска на углах контура");
+        op!(
+            OpKind::CornerFillet,
+            corner_fillet,
+            "Скругление углов контура"
+        );
+        op!(
+            OpKind::CornerChamfer,
+            corner_chamfer,
+            "Фаска на углах контура"
+        );
         op!(OpKind::PatternGrid, pattern_grid, "Массив копий сеткой");
-        op!(OpKind::PatternCircle, pattern_circle, "Массив копий по кругу");
-        if tool_button(ui, &icons.delete, "Удалить выбранную фигуру (Del)", false) {
+        op!(
+            OpKind::PatternCircle,
+            pattern_circle,
+            "Массив копий по кругу"
+        );
+        if tool_button(
+            ui,
+            &icons.delete,
+            "Удалить выбранную фигуру или сегмент (Del)",
+            false,
+        ) {
             if let Some(i) = edit.selected.take() {
+                edit.stop_chain();
                 if let Some(sketch) = self.part.sketch_mut(edit.id) {
                     sketch.remove_shape(i);
                 }
@@ -424,9 +520,24 @@ impl App {
             .on_hover_text("Рисовать штриховые вспомогательные линии (не входят в тело)");
         ui.checkbox(&mut self.snap, "Привязка к сетке");
         ui.checkbox(&mut self.snap_objects, "Привязка к объектам")
-            .on_hover_text("К точкам и линиям этого и более ранних эскизов, к рёбрам и вершинам тела");
-        ui.add(drag_value(&mut self.grid_step).speed(0.1).range(0.1..=100.0).suffix(" мм"))
-            .on_hover_text("Шаг сетки");
+            .on_hover_text(
+                "К точкам и линиям этого и более ранних эскизов, к рёбрам и вершинам тела",
+            );
+        ui.add(
+            drag_value(&mut self.grid_step)
+                .speed(0.1)
+                .range(0.1..=100.0)
+                .suffix(" мм"),
+        )
+        .on_hover_text(
+            "Шаг сетки (при ширине эскиза < 10 мм вместо 1 мм автоматически используется 0.2 мм)",
+        );
+        let eff_step = self.effective_grid_step(self.view_rect);
+        if (eff_step - self.grid_step.max(0.1)).abs() > 1e-6 {
+            ui.weak(format!("({} мм)", fmt_mm(eff_step))).on_hover_text(
+                "Ширина видимого эскиза < 10 мм — сетка и привязка уменьшены до 0.2 мм",
+            );
+        }
         if add_image {
             self.add_image();
         }
@@ -437,12 +548,23 @@ impl App {
 
     /// Импорт контуров из SVG в редактируемый эскиз; импортированное выбирается группой.
     fn import_svg(&mut self) {
-        let Some(id) = self.sketch.as_ref().map(|e| e.id) else { return };
-        let Some(path) = rfd::FileDialog::new().add_filter("SVG", &["svg"]).pick_file() else { return };
-        let shapes = std::fs::read_to_string(&path).map_err(|e| format!("Не удалось прочитать файл: {e}")).and_then(|t| crate::svg::parse(&t));
+        let Some(id) = self.sketch.as_ref().map(|e| e.id) else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("SVG", &["svg"])
+            .pick_file()
+        else {
+            return;
+        };
+        let shapes = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Не удалось прочитать файл: {e}"))
+            .and_then(|t| crate::svg::parse(&t));
         match shapes {
             Ok(shapes) => {
-                let Some(sketch) = self.part.sketch_mut(id) else { return };
+                let Some(sketch) = self.part.sketch_mut(id) else {
+                    return;
+                };
                 let first = sketch.shapes.len();
                 let count = shapes.len();
                 sketch.shapes.extend(shapes);
@@ -451,7 +573,9 @@ impl App {
                     edit.selected = None;
                     edit.tool = super::sketch_ui::Tool::Select;
                 }
-                self.status = format!("Импортировано контуров: {count}. Тяните — сдвиг, угловые маркеры — масштаб");
+                self.status = format!(
+                    "Импортировано контуров: {count}. Тяните — сдвиг, угловые маркеры — масштаб"
+                );
             }
             Err(e) => self.status = format!("SVG не импортирован: {e}"),
         }
@@ -480,9 +604,14 @@ impl App {
         if tool_button(ui, &self.icons.zoom_out, "Отдалить", false) {
             self.cam.zoom(rect, center, 0.8);
         }
-        let tip = if self.cam.perspective { "Перспектива включена" } else { "Перспектива выключена" };
+        let tip = if self.cam.perspective {
+            "Перспектива включена"
+        } else {
+            "Перспектива выключена"
+        };
         ui.menu_button("Перспектива", |ui| {
-            ui.checkbox(&mut self.cam.perspective, "Включить перспективу").on_hover_text(tip);
+            ui.checkbox(&mut self.cam.perspective, "Включить перспективу")
+                .on_hover_text(tip);
             ui.add_enabled_ui(self.cam.perspective, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("Угол обзора");
@@ -491,15 +620,28 @@ impl App {
             });
             ui.weak("Чем больше угол, тем сильнее перспектива.\nВ эскизе вид всегда параллельный.");
         });
-        if tool_button(ui, &self.icons.solid_view, "Тело с рёбрами", self.render_mode == RenderMode::Solid) {
+        if tool_button(
+            ui,
+            &self.icons.solid_view,
+            "Тело с рёбрами",
+            self.render_mode == RenderMode::Solid,
+        ) {
             self.render_mode = RenderMode::Solid;
         }
-        if tool_button(ui, &self.icons.wireframe, "Каркас: только рёбра", self.render_mode == RenderMode::Wireframe) {
+        if tool_button(
+            ui,
+            &self.icons.wireframe,
+            "Каркас: только рёбра",
+            self.render_mode == RenderMode::Wireframe,
+        ) {
             self.render_mode = RenderMode::Wireframe;
         }
         ui.menu_button("Отрисовка", |ui| {
             for mode in RenderMode::ALL {
-                if ui.selectable_label(self.render_mode == mode, mode.name()).clicked() {
+                if ui
+                    .selectable_label(self.render_mode == mode, mode.name())
+                    .clicked()
+                {
                     self.render_mode = mode;
                     ui.close();
                 }
@@ -518,7 +660,9 @@ impl App {
             .file
             .as_ref()
             .and_then(|p| p.file_name())
-            .map_or("новая деталь".into(), |n| n.to_string_lossy().into_owned());
+            .map_or("новая деталь".into(), |n| {
+                n.to_string_lossy().into_owned()
+            });
         let (mut save, mut discard, mut cancel) = (false, false, false);
         egui::Window::new("Закрытие программы")
             .collapsible(false)
@@ -557,14 +701,20 @@ impl App {
 
     /// Окно параметров операции над выбранной фигурой эскиза.
     pub(super) fn sketch_op_window(&mut self, ctx: &egui::Context) {
-        let Some(edit) = self.sketch.as_mut() else { return };
+        let Some(edit) = self.sketch.as_mut() else {
+            return;
+        };
         let Some(kind) = edit.op else { return };
         let id = edit.id;
         let Some(index) = edit.selected else {
             edit.op = None;
             return;
         };
-        let corner_total = self.part.sketch(id).and_then(|s| s.shapes.get(index)).map_or(0, |s| s.points().len());
+        let corner_total = self
+            .part
+            .sketch(id)
+            .and_then(|s| s.shapes.get(index))
+            .map_or(0, |s| s.points().len());
         let (mut apply, mut close) = (false, false);
         egui::Window::new(kind.title())
             .collapsible(false)
@@ -580,7 +730,12 @@ impl App {
                     OpKind::Rotate => {
                         ui.horizontal(|ui| {
                             ui.label("Угол");
-                            ui.add(drag_value(&mut p.angle).speed(1.0).max_decimals(1).suffix("°"));
+                            ui.add(
+                                drag_value(&mut p.angle)
+                                    .speed(1.0)
+                                    .max_decimals(1)
+                                    .suffix("°"),
+                            );
                         });
                         pivot_choice(ui, p);
                     }
@@ -598,14 +753,13 @@ impl App {
                             "Ось Y (x = 0)",
                             "Ось X (y = 0)",
                         ];
-                        egui::ComboBox::from_label("Ось").selected_text(names[p.mirror_axis.min(3)]).show_ui(
-                            ui,
-                            |ui| {
+                        egui::ComboBox::from_label("Ось")
+                            .selected_text(names[p.mirror_axis.min(3)])
+                            .show_ui(ui, |ui| {
                                 for (i, name) in names.iter().enumerate() {
                                     ui.selectable_value(&mut p.mirror_axis, i, *name);
                                 }
-                            },
-                        );
+                            });
                         ui.checkbox(&mut p.keep, "Оставить исходную фигуру");
                     }
                     OpKind::Copy => {
@@ -625,19 +779,29 @@ impl App {
                     }
                     OpKind::CornerFillet | OpKind::CornerChamfer => {
                         ui.horizontal(|ui| {
-                            ui.label(if kind == OpKind::CornerFillet { "Радиус" } else { "Размер фаски" });
+                            ui.label(if kind == OpKind::CornerFillet {
+                                "Радиус"
+                            } else {
+                                "Размер фаски"
+                            });
                             ui.add(mm(&mut p.size).range(MIN_SIZE..=1.0e4));
                         });
                         ui.label(format!("Отмечено вершин: {}", edit.corners.len()));
                         ui.horizontal(|ui| {
-                            if ui.small_button("Все").on_hover_text("Отметить все вершины фигуры").clicked() {
+                            if ui
+                                .small_button("Все")
+                                .on_hover_text("Отметить все вершины фигуры")
+                                .clicked()
+                            {
                                 edit.corners = (0..corner_total).collect();
                             }
                             if ui.small_button("Снять").clicked() {
                                 edit.corners.clear();
                             }
                         });
-                        ui.weak("Щёлкните по вершинам фигуры на виде — обработаются только отмеченные.");
+                        ui.weak(
+                            "Щёлкните по вершинам фигуры на виде — обработаются только отмеченные.",
+                        );
                     }
                     OpKind::PatternGrid => {
                         ui.horizontal(|ui| {
@@ -660,7 +824,12 @@ impl App {
                         });
                         ui.horizontal(|ui| {
                             ui.label("Сектор");
-                            ui.add(drag_value(&mut p.sweep).speed(1.0).range(1.0..=360.0).suffix("°"));
+                            ui.add(
+                                drag_value(&mut p.sweep)
+                                    .speed(1.0)
+                                    .range(1.0..=360.0)
+                                    .suffix("°"),
+                            );
                         });
                         pivot_choice(ui, p);
                     }
@@ -920,7 +1089,8 @@ impl App {
             Selection::Face(i) => {
                 if self.mesh.faces.get(i).is_some_and(|f| f.planar) {
                     ui.label("Плоская грань");
-                    if icon_text_button(ui, &self.icons.sketch, "Создать эскиз на грани", "") {
+                    if icon_text_button(ui, &self.icons.sketch, "Создать эскиз на грани", "")
+                    {
                         self.start_sketch();
                     }
                     ui.weak("Ctrl+щелчок — выбрать несколько граней для скругления или фаски.");
@@ -933,8 +1103,18 @@ impl App {
                 ui.label(format!("Выбрано граней: {}", list.len()));
                 ui.weak("Ctrl+щелчок — добавить или убрать грань. Скругление и фаска берут все рёбра выбранных граней.");
                 ui.add_space(4.0);
-                let fillet = icon_text_button(ui, &self.icons.fillet, "Скругление", "Скругление выбранных рёбер");
-                let chamfer = icon_text_button(ui, &self.icons.chamfer, "Фаска", "Фаска на выбранных рёбрах");
+                let fillet = icon_text_button(
+                    ui,
+                    &self.icons.fillet,
+                    "Скругление",
+                    "Скругление выбранных рёбер",
+                );
+                let chamfer = icon_text_button(
+                    ui,
+                    &self.icons.chamfer,
+                    "Фаска",
+                    "Фаска на выбранных рёбрах",
+                );
                 if fillet || chamfer {
                     self.add_edge_feature(chamfer);
                 }
@@ -958,8 +1138,18 @@ impl App {
                 }
                 ui.weak("Ctrl+щелчок — добавить или убрать ребро.");
                 ui.add_space(4.0);
-                let fillet = icon_text_button(ui, &self.icons.fillet, "Скругление", "Скругление выбранных рёбер");
-                let chamfer = icon_text_button(ui, &self.icons.chamfer, "Фаска", "Фаска на выбранных рёбрах");
+                let fillet = icon_text_button(
+                    ui,
+                    &self.icons.fillet,
+                    "Скругление",
+                    "Скругление выбранных рёбер",
+                );
+                let chamfer = icon_text_button(
+                    ui,
+                    &self.icons.chamfer,
+                    "Фаска",
+                    "Фаска на выбранных рёбрах",
+                );
                 if fillet || chamfer {
                     self.add_edge_feature(chamfer);
                 }
@@ -974,43 +1164,56 @@ impl App {
         let sketch_icon = self.icons.sketch.clone();
         let delete_icon = self.icons.delete.clone();
         // Области эскиза для вытягивания: (индекс элементарной области, подпись, включена).
-        let regions: Option<(u64, Vec<crate::sketch::SketchRegion>, Vec<(usize, String, bool)>)> =
-            match self.part.feature(id).map(|f| &f.kind) {
-                Some(
-                    FeatureKind::Boss { sketch, .. }
-                    | FeatureKind::Revolve { sketch, .. }
-                    | FeatureKind::Helix { sketch, .. }
-                    | FeatureKind::Sweep { sketch, .. }
-                    | FeatureKind::Cut { sketch, .. },
-                ) => {
-                    self.part.sketch(*sketch).map(|sk| {
-                        let regs = sk.extract_regions();
-                        let active = sk.active_region_indices(id, &regs);
-                        let rows = regs
-                            .iter()
-                            .enumerate()
-                            .map(|(k, r)| {
-                                let indent = if r.depth > 0 { "  ↳ ".repeat(r.depth.min(3)) } else { String::new() };
-                                (k, format!("{indent}{}. Область ({} мм²)", k + 1, fmt_mm(r.area)), active.contains(&k))
-                            })
-                            .collect();
-                        (*sketch, regs, rows)
+        let regions: Option<(
+            u64,
+            Vec<crate::sketch::SketchRegion>,
+            Vec<(usize, String, bool)>,
+        )> = match self.part.feature(id).map(|f| &f.kind) {
+            Some(
+                FeatureKind::Boss { sketch, .. }
+                | FeatureKind::Revolve { sketch, .. }
+                | FeatureKind::Helix { sketch, .. }
+                | FeatureKind::Sweep { sketch, .. }
+                | FeatureKind::Cut { sketch, .. },
+            ) => self.part.sketch(*sketch).map(|sk| {
+                let regs = sk.extract_regions();
+                let active = sk.active_region_indices(id, &regs);
+                let rows = regs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, r)| {
+                        let indent = if r.depth > 0 {
+                            "  ↳ ".repeat(r.depth.min(3))
+                        } else {
+                            String::new()
+                        };
+                        (
+                            k,
+                            format!("{indent}{}. Область ({} мм²)", k + 1, fmt_mm(r.area)),
+                            active.contains(&k),
+                        )
                     })
-                }
-                _ => None,
-            };
-        let revolve_axes: Vec<(RevolveAxis, String)> = match self.part.feature(id).map(|f| &f.kind) {
-            Some(FeatureKind::Revolve { sketch, .. }) => collect_sketch_axes(&self.part, id, *sketch)
-                .into_iter()
-                .filter_map(|(ax, label)| RevolveAxis::try_from(ax).ok().map(|ra| (ra, label)))
-                .collect(),
+                    .collect();
+                (*sketch, regs, rows)
+            }),
+            _ => None,
+        };
+        let revolve_axes: Vec<(RevolveAxis, String)> = match self.part.feature(id).map(|f| &f.kind)
+        {
+            Some(FeatureKind::Revolve { sketch, .. }) => {
+                collect_sketch_axes(&self.part, id, *sketch)
+                    .into_iter()
+                    .filter_map(|(ax, label)| RevolveAxis::try_from(ax).ok().map(|ra| (ra, label)))
+                    .collect()
+            }
             _ => vec![],
         };
         let helix_axes: Vec<(HelixAxis, String)> = match self.part.feature(id).map(|f| &f.kind) {
             Some(FeatureKind::Helix { sketch, .. }) => collect_sketch_axes(&self.part, id, *sketch),
             _ => vec![],
         };
-        let sweep_paths: Vec<((u64, usize), String)> = match self.part.feature(id).map(|f| &f.kind) {
+        let sweep_paths: Vec<((u64, usize), String)> = match self.part.feature(id).map(|f| &f.kind)
+        {
             Some(FeatureKind::Sweep { sketch, .. }) => {
                 let mut opts = Vec::new();
                 for pass_other in [true, false] {
@@ -1020,14 +1223,27 @@ impl App {
                             if is_other != pass_other {
                                 continue;
                             }
-                            let FeatureKind::Sketch(sk) = &sk_f.kind else { continue };
+                            let FeatureKind::Sketch(sk) = &sk_f.kind else {
+                                continue;
+                            };
                             for (si, sh) in sk.shapes.iter().enumerate() {
                                 if (!sh.is_closed()) != pass_open {
                                     continue;
                                 }
-                                let kind_name = if sh.is_closed() { "контур" } else { "кривая" };
-                                let prefix = if is_other { sk_f.name.as_str() } else { "Текущий эскиз" };
-                                opts.push(((sk_f.id, si), format!("{prefix}: {kind_name} {}", si + 1)));
+                                let kind_name = if sh.is_closed() {
+                                    "контур"
+                                } else {
+                                    "кривая"
+                                };
+                                let prefix = if is_other {
+                                    sk_f.name.as_str()
+                                } else {
+                                    "Текущий эскиз"
+                                };
+                                opts.push((
+                                    (sk_f.id, si),
+                                    format!("{prefix}: {kind_name} {}", si + 1),
+                                ));
                             }
                         }
                     }
@@ -1082,7 +1298,11 @@ impl App {
                 ui.label(label);
                 ui.add_enabled(
                     enabled,
-                    drag_value(depth).speed(0.25).range(MIN_SIZE..=1.0e4).max_decimals(1).suffix(" мм"),
+                    drag_value(depth)
+                        .speed(0.25)
+                        .range(MIN_SIZE..=1.0e4)
+                        .max_decimals(1)
+                        .suffix(" мм"),
                 )
                 .changed()
             })
@@ -1107,12 +1327,15 @@ impl App {
                     n.z
                 ));
                 ui.add_space(4.0);
-                if icon_text_button(ui, &sketch_icon, "Создать эскиз на плоскости", "") {
+                if icon_text_button(ui, &sketch_icon, "Создать эскиз на плоскости", "")
+                {
                     start_sketch_here = true;
                 }
             }
             FeatureKind::Sketch(sketch) => {
-                if editing != Some(id) && icon_text_button(ui, &sketch_icon, "Редактировать эскиз", "") {
+                if editing != Some(id)
+                    && icon_text_button(ui, &sketch_icon, "Редактировать эскиз", "")
+                {
                     edit = true;
                 }
                 ui.add_space(4.0);
@@ -1123,32 +1346,58 @@ impl App {
                 if let Some(img) = &mut sketch.image {
                     ui.add_space(6.0);
                     ui.strong("Картинка-подложка");
-                    let name = std::path::Path::new(&img.path).file_name().map(|n| n.to_string_lossy().into_owned());
+                    let name = std::path::Path::new(&img.path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned());
                     ui.weak(name.unwrap_or_default()).on_hover_text(&img.path);
-                    egui::Grid::new("sketch_image").num_columns(2).show(ui, |ui| {
-                        let row = |ui: &mut egui::Ui, label: &str, v: &mut f64, min: f64| {
-                            ui.label(label);
-                            let drag = drag_value(v).speed(0.5).range(min..=1.0e5).max_decimals(1).suffix(" мм");
-                            ui.add(drag);
+                    egui::Grid::new("sketch_image")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            let row = |ui: &mut egui::Ui, label: &str, v: &mut f64, min: f64| {
+                                ui.label(label);
+                                let drag = drag_value(v)
+                                    .speed(0.5)
+                                    .range(min..=1.0e5)
+                                    .max_decimals(1)
+                                    .suffix(" мм");
+                                ui.add(drag);
+                                ui.end_row();
+                            };
+                            row(ui, "Ширина", &mut img.width, MIN_SIZE);
+                            row(ui, "X левого края", &mut img.x, -1.0e5);
+                            row(ui, "Y нижнего края", &mut img.y, -1.0e5);
+                            ui.label("Яркость");
+                            ui.add(egui::Slider::new(&mut img.opacity, 0.05..=1.0));
                             ui.end_row();
-                        };
-                        row(ui, "Ширина", &mut img.width, MIN_SIZE);
-                        row(ui, "X левого края", &mut img.x, -1.0e5);
-                        row(ui, "Y нижнего края", &mut img.y, -1.0e5);
-                        ui.label("Яркость");
-                        ui.add(egui::Slider::new(&mut img.opacity, 0.05..=1.0));
-                        ui.end_row();
-                    });
+                        });
                     drop_image = ui.button("Убрать картинку").clicked();
                 }
                 if drop_image {
                     sketch.image = None;
                 }
             }
-            FeatureKind::Boss { depth, flip, both, depth2, separate, start, .. } => {
-                changed |= extrude_start_ui(ui, id, start, sketch_plane_for_op, &mut pick_extrude_vertex);
+            FeatureKind::Boss {
+                depth,
+                flip,
+                both,
+                depth2,
+                separate,
+                start,
+                ..
+            } => {
+                changed |=
+                    extrude_start_ui(ui, id, start, sketch_plane_for_op, &mut pick_extrude_vertex);
                 ui.separator();
-                changed |= depth_row(ui, if *both { "Глубина 1" } else { "Глубина" }, depth, true);
+                changed |= depth_row(
+                    ui,
+                    if *both {
+                        "Глубина 1"
+                    } else {
+                        "Глубина"
+                    },
+                    depth,
+                    true,
+                );
                 changed |= ui.checkbox(flip, "Обратное направление").changed();
                 if ui.checkbox(both, "В обе стороны").changed() {
                     if *both && *depth2 < MIN_SIZE {
@@ -1158,7 +1407,8 @@ impl App {
                 }
                 if *both {
                     changed |= depth_row(ui, "В другую сторону", depth2, true);
-                    if (*depth2 - *depth).abs() > 0.05 && ui.small_button("= Симметрично").clicked() {
+                    if (*depth2 - *depth).abs() > 0.05 && ui.small_button("= Симметрично").clicked()
+                    {
                         *depth2 = *depth;
                         changed = true;
                     }
@@ -1182,7 +1432,13 @@ impl App {
                     }
                 }
             }
-            FeatureKind::Revolve { sketch, angle, axis, flip, separate } => {
+            FeatureKind::Revolve {
+                sketch,
+                angle,
+                axis,
+                flip,
+                separate,
+            } => {
                 let sk_label = sketch_choices
                     .iter()
                     .find(|(sid, _)| sid == sketch)
@@ -1200,7 +1456,13 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Угол");
                     changed |= ui
-                        .add(drag_value(angle).speed(1.0).range(1.0..=360.0).max_decimals(1).suffix("°"))
+                        .add(
+                            drag_value(angle)
+                                .speed(1.0)
+                                .range(1.0..=360.0)
+                                .max_decimals(1)
+                                .suffix("°"),
+                        )
                         .changed();
                     if (*angle - 360.0).abs() > 0.05 && ui.small_button("360°").clicked() {
                         *angle = 360.0;
@@ -1258,8 +1520,12 @@ impl App {
                 egui::ComboBox::from_label("Режим")
                     .selected_text(mode_label)
                     .show_ui(ui, |ui| {
-                        changed |= ui.selectable_value(mode, HelixMode::OnCircle, "На окружности (пружина)").changed();
-                        changed |= ui.selectable_value(mode, HelixMode::Profile, "Профиль из эскиза").changed();
+                        changed |= ui
+                            .selectable_value(mode, HelixMode::OnCircle, "На окружности (пружина)")
+                            .changed();
+                        changed |= ui
+                            .selectable_value(mode, HelixMode::Profile, "Профиль из эскиза")
+                            .changed();
                     });
                 let ax_label = helix_axes
                     .iter()
@@ -1282,14 +1548,25 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Число витков");
                     changed |= ui
-                        .add(drag_value(turns).speed(0.1).range(0.05..=200.0).max_decimals(2))
+                        .add(
+                            drag_value(turns)
+                                .speed(0.1)
+                                .range(0.05..=200.0)
+                                .max_decimals(2),
+                        )
                         .changed();
                 });
                 let mut height = *pitch * *turns;
                 ui.horizontal(|ui| {
                     ui.label("Высота");
                     if ui
-                        .add(drag_value(&mut height).speed(0.5).range(MIN_SIZE..=1.0e4).max_decimals(1).suffix(" мм"))
+                        .add(
+                            drag_value(&mut height)
+                                .speed(0.5)
+                                .range(MIN_SIZE..=1.0e4)
+                                .max_decimals(1)
+                                .suffix(" мм"),
+                        )
                         .changed()
                         && *pitch >= MIN_SIZE
                     {
@@ -1297,7 +1574,9 @@ impl App {
                         changed = true;
                     }
                 });
-                changed |= ui.checkbox(flip, "Обратное направление вдоль оси").changed();
+                changed |= ui
+                    .checkbox(flip, "Обратное направление вдоль оси")
+                    .changed();
                 changed |= ui.checkbox(left_hand, "Левая спираль").changed();
                 if ui.checkbox(cut, "Вырез из основного тела").changed() {
                     if *cut {
@@ -1323,7 +1602,14 @@ impl App {
                     );
                 }
             }
-            FeatureKind::Sweep { path_sketch, path_shape, frenet, cut, separate, .. } => {
+            FeatureKind::Sweep {
+                path_sketch,
+                path_shape,
+                frenet,
+                cut,
+                separate,
+                ..
+            } => {
                 let mut cur_key = (*path_sketch, *path_shape);
                 let cur_label = sweep_paths
                     .iter()
@@ -1369,11 +1655,39 @@ impl App {
                     );
                 }
             }
-            FeatureKind::Cut { depth, through_all, flip, both, through_all2, depth2, start, .. } => {
-                changed |= extrude_start_ui(ui, id, start, sketch_plane_for_op, &mut pick_extrude_vertex);
+            FeatureKind::Cut {
+                depth,
+                through_all,
+                flip,
+                both,
+                through_all2,
+                depth2,
+                start,
+                ..
+            } => {
+                changed |=
+                    extrude_start_ui(ui, id, start, sketch_plane_for_op, &mut pick_extrude_vertex);
                 ui.separator();
-                changed |= ui.checkbox(through_all, if *both { "Насквозь в сторону 1" } else { "Насквозь" }).changed();
-                changed |= depth_row(ui, if *both { "Глубина 1" } else { "Глубина" }, depth, !*through_all);
+                changed |= ui
+                    .checkbox(
+                        through_all,
+                        if *both {
+                            "Насквозь в сторону 1"
+                        } else {
+                            "Насквозь"
+                        },
+                    )
+                    .changed();
+                changed |= depth_row(
+                    ui,
+                    if *both {
+                        "Глубина 1"
+                    } else {
+                        "Глубина"
+                    },
+                    depth,
+                    !*through_all,
+                );
                 changed |= ui.checkbox(flip, "Обратное направление").changed();
                 if ui.checkbox(both, "В обе стороны").changed() {
                     if *both && *depth2 < MIN_SIZE {
@@ -1382,9 +1696,15 @@ impl App {
                     changed = true;
                 }
                 if *both {
-                    changed |= ui.checkbox(through_all2, "Насквозь в другую сторону").changed();
+                    changed |= ui
+                        .checkbox(through_all2, "Насквозь в другую сторону")
+                        .changed();
                     changed |= depth_row(ui, "В другую сторону", depth2, !*through_all2);
-                    if !*through_all && !*through_all2 && (*depth2 - *depth).abs() > 0.05 && ui.small_button("= Симметрично").clicked() {
+                    if !*through_all
+                        && !*through_all2
+                        && (*depth2 - *depth).abs() > 0.05
+                        && ui.small_button("= Симметрично").clicked()
+                    {
                         *depth2 = *depth;
                         changed = true;
                     }
@@ -1404,18 +1724,32 @@ impl App {
                     }
                 }
             }
-            FeatureKind::Fillet { edges, radius: size } | FeatureKind::Chamfer { edges, distance: size } => {
+            FeatureKind::Fillet {
+                edges,
+                radius: size,
+            }
+            | FeatureKind::Chamfer {
+                edges,
+                distance: size,
+            } => {
                 let r_drag = ui
                     .horizontal(|ui| {
                         ui.label("Размер");
-                        let drag =
-                            drag_value(size).speed(0.1).range(MIN_SIZE..=1.0e3).max_decimals(1).suffix(" мм");
+                        let drag = drag_value(size)
+                            .speed(0.1)
+                            .range(MIN_SIZE..=1.0e3)
+                            .max_decimals(1)
+                            .suffix(" мм");
                         let resp = ui.add(drag);
                         changed |= resp.changed();
                         resp
                     })
                     .inner;
-                let slider_max = if *size > 25.0 { (*size * 1.5).ceil().min(1.0e3) } else { 25.0 };
+                let slider_max = if *size > 25.0 {
+                    (*size * 1.5).ceil().min(1.0e3)
+                } else {
+                    25.0
+                };
                 let slider_resp = ui.add(
                     egui::Slider::new(size, MIN_SIZE..=slider_max)
                         .step_by(0.1)
@@ -1432,14 +1766,21 @@ impl App {
                         y
                     });
                     if scroll != 0.0 {
-                        let step = if ui.input(|i| i.modifiers.shift) { 0.1 } else { 0.5 };
+                        let step = if ui.input(|i| i.modifiers.shift) {
+                            0.1
+                        } else {
+                            0.5
+                        };
                         let delta = if scroll > 0.0 { step } else { -step };
                         *size = ((*size + delta).clamp(MIN_SIZE, 1.0e3) * 10.0).round() / 10.0;
                         changed = true;
                     }
                 }
                 if let Some(max_ok) = suggested_size {
-                    if ui.button(format!("Поставить макс. размер ({} мм)", fmt_mm(max_ok))).clicked() {
+                    if ui
+                        .button(format!("Поставить макс. размер ({} мм)", fmt_mm(max_ok)))
+                        .clicked()
+                    {
                         *size = max_ok;
                         changed = true;
                     }
@@ -1447,12 +1788,22 @@ impl App {
                 ui.weak("Колесо мыши по бегунку (Shift — шаг 0,1 мм)");
                 ui.weak(format!("Рёбер: {}", edges.len()));
             }
-            FeatureKind::Boolean { op, target, tool, separate } => {
+            FeatureKind::Boolean {
+                op,
+                target,
+                tool,
+                separate,
+            } => {
                 egui::ComboBox::from_label("Операция")
                     .selected_text(op.label())
                     .show_ui(ui, |ui| {
-                        for candidate in [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect] {
-                            if ui.selectable_value(op, candidate, candidate.label()).changed() {
+                        for candidate in
+                            [BooleanOp::Union, BooleanOp::Subtract, BooleanOp::Intersect]
+                        {
+                            if ui
+                                .selectable_value(op, candidate, candidate.label())
+                                .changed()
+                            {
                                 changed = true;
                             }
                         }
@@ -1474,7 +1825,11 @@ impl App {
                 let tool_label = body_choices
                     .iter()
                     .find_map(|(bid, s)| (*bid == Some(*tool)).then_some(s.as_str()))
-                    .or_else(|| sketch_choices.iter().find_map(|(sid, s)| (*sid == *tool).then_some(s.as_str())))
+                    .or_else(|| {
+                        sketch_choices
+                            .iter()
+                            .find_map(|(sid, s)| (*sid == *tool).then_some(s.as_str()))
+                    })
                     .unwrap_or("Не выбрано");
                 egui::ComboBox::from_label("Тело 2 (инструмент)")
                     .selected_text(tool_label)
@@ -1489,7 +1844,10 @@ impl App {
                         if !sketch_choices.is_empty() {
                             ui.separator();
                             for (sid, name) in &sketch_choices {
-                                if ui.selectable_value(tool, *sid, format!("Эскиз: {name}")).changed() {
+                                if ui
+                                    .selectable_value(tool, *sid, format!("Эскиз: {name}"))
+                                    .changed()
+                                {
                                     changed = true;
                                 }
                             }
@@ -1502,14 +1860,25 @@ impl App {
                         changed = true;
                     }
                 }
-                changed |= ui.checkbox(separate, "Результат как отдельное тело").changed();
+                changed |= ui
+                    .checkbox(separate, "Результат как отдельное тело")
+                    .changed();
             }
-            FeatureKind::ImportBody { offset, rotate_deg, .. } => {
+            FeatureKind::ImportBody {
+                offset, rotate_deg, ..
+            } => {
                 ui.strong("Смещение (мм)");
                 for (axis_name, i) in [("X", 0usize), ("Y", 1), ("Z", 2)] {
                     ui.horizontal(|ui| {
                         ui.label(axis_name);
-                        changed |= ui.add(drag_value(&mut offset[i]).speed(0.5).max_decimals(2).suffix(" мм")).changed();
+                        changed |= ui
+                            .add(
+                                drag_value(&mut offset[i])
+                                    .speed(0.5)
+                                    .max_decimals(2)
+                                    .suffix(" мм"),
+                            )
+                            .changed();
                     });
                 }
                 ui.add_space(4.0);
@@ -1518,7 +1887,13 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(axis_name);
                         changed |= ui
-                            .add(drag_value(&mut rotate_deg[i]).speed(1.0).range(-360.0..=360.0).max_decimals(1).suffix("°"))
+                            .add(
+                                drag_value(&mut rotate_deg[i])
+                                    .speed(1.0)
+                                    .range(-360.0..=360.0)
+                                    .max_decimals(1)
+                                    .suffix("°"),
+                            )
                             .changed();
                     });
                 }
@@ -1531,7 +1906,9 @@ impl App {
         }
         if changed {
             match &feature.kind {
-                FeatureKind::Boss { depth, .. } | FeatureKind::Cut { depth, .. } => self.last_depth = *depth,
+                FeatureKind::Boss { depth, .. } | FeatureKind::Cut { depth, .. } => {
+                    self.last_depth = *depth
+                }
                 FeatureKind::Fillet { radius, .. } => self.last_fillet = *radius,
                 FeatureKind::Chamfer { distance, .. } => self.last_chamfer = *distance,
                 FeatureKind::Revolve { .. }
@@ -1600,7 +1977,9 @@ fn collect_sketch_axes(part: &Part, before_id: u64, sketch: u64) -> Vec<(HelixAx
             if other_f.id == sketch {
                 continue;
             }
-            let FeatureKind::Sketch(other_sk) = &other_f.kind else { continue };
+            let FeatureKind::Sketch(other_sk) = &other_f.kind else {
+                continue;
+            };
             for (si, sh) in other_sk.shapes.iter().enumerate() {
                 let mut seg = 0;
                 while let Some((a, b, bulge)) = sh.segment(seg) {

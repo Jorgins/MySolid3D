@@ -20,8 +20,16 @@ pub fn encode_base64(data: &[u8]) -> String {
         let v = (b0 << 16) | (b1 << 8) | b2;
         out.push(TABLE[((v >> 18) & 63) as usize] as char);
         out.push(TABLE[((v >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 { TABLE[((v >> 6) & 63) as usize] as char } else { '=' });
-        out.push(if chunk.len() > 2 { TABLE[(v & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 1 {
+            TABLE[((v >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(v & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     out
 }
@@ -43,7 +51,9 @@ pub fn render_thumbnail_png(mesh: &RenderMesh, part: &Part) -> Option<Vec<u8>> {
     let right = DVec3::new(-sy, cy, 0.0);
     let up = eye.cross(right);
 
-    let proj = |p: DVec3| -> (f32, f32, f32) { (p.dot(right) as f32, p.dot(up) as f32, p.dot(eye) as f32) };
+    let proj = |p: DVec3| -> (f32, f32, f32) {
+        (p.dot(right) as f32, p.dot(up) as f32, p.dot(eye) as f32)
+    };
 
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -113,7 +123,8 @@ pub fn render_thumbnail_png(mesh: &RenderMesh, part: &Part) -> Option<Vec<u8>> {
         if n.z < 0.0 {
             n = -n;
         }
-        let ambient = Vec3::new(0.36, 0.35, 0.36).lerp(Vec3::new(0.56, 0.59, 0.65), n.y * 0.5 + 0.5);
+        let ambient =
+            Vec3::new(0.36, 0.35, 0.36).lerp(Vec3::new(0.56, 0.59, 0.65), n.y * 0.5 + 0.5);
         let key_dir = Vec3::new(-0.45, 0.65, 0.62).normalize();
         let fill_dir = Vec3::new(0.75, 0.10, 0.45).normalize();
         let key = n.dot(key_dir).max(0.0);
@@ -125,12 +136,16 @@ pub fn render_thumbnail_png(mesh: &RenderMesh, part: &Part) -> Option<Vec<u8>> {
             + Vec3::new(0.65, 0.78, 1.0) * (fres * 0.15);
         let mut alpha = 255u8;
         if mat == 1 || mat == 11 {
-            let hl = n.dot(half_dir).max(0.0).powf(if mat == 11 { 140.0 } else { 42.0 });
+            let hl = n
+                .dot(half_dir)
+                .max(0.0)
+                .powf(if mat == 11 { 140.0 } else { 42.0 });
             let env_k = (n.y * 0.5 + 0.5).clamp(0.1, 0.9);
             col = base * (0.25 + env_k * 0.75) + Vec3::splat(hl * 0.95);
         } else if mat == 2 || mat == 10 {
             let hl = n.dot(half_dir).max(0.0).powf(95.0);
-            col = base.lerp(Vec3::ONE, if mat == 2 { 0.45 } else { 0.15 }) * (ambient * 0.7 + key * 0.4)
+            col = base.lerp(Vec3::ONE, if mat == 2 { 0.45 } else { 0.15 })
+                * (ambient * 0.7 + key * 0.4)
                 + Vec3::splat(hl * 0.9);
             alpha = if mat == 2 { 155 } else { 205 };
         }
@@ -208,9 +223,14 @@ pub fn render_thumbnail_png(mesh: &RenderMesh, part: &Part) -> Option<Vec<u8>> {
                             let inv = 1.0 - af;
                             let da = rgba[p_off + 3] as f32 / 255.0;
                             if da > 0.01 {
-                                rgba[p_off] = ((c.x * 255.0 * af + rgba[p_off] as f32 * inv)).min(255.0) as u8;
-                                rgba[p_off + 1] = ((c.y * 255.0 * af + rgba[p_off + 1] as f32 * inv)).min(255.0) as u8;
-                                rgba[p_off + 2] = ((c.z * 255.0 * af + rgba[p_off + 2] as f32 * inv)).min(255.0) as u8;
+                                rgba[p_off] =
+                                    (c.x * 255.0 * af + rgba[p_off] as f32 * inv).min(255.0) as u8;
+                                rgba[p_off + 1] = (c.y * 255.0 * af + rgba[p_off + 1] as f32 * inv)
+                                    .min(255.0)
+                                    as u8;
+                                rgba[p_off + 2] = (c.z * 255.0 * af + rgba[p_off + 2] as f32 * inv)
+                                    .min(255.0)
+                                    as u8;
                                 rgba[p_off + 3] = 255;
                             } else {
                                 rgba[p_off] = (c.x * 255.0).round() as u8;
@@ -280,7 +300,12 @@ pub fn render_thumbnail_png(mesh: &RenderMesh, part: &Part) -> Option<Vec<u8>> {
 
     let mut png = Vec::new();
     PngEncoder::new(&mut png)
-        .write_image(&out, THUMB_SIZE as u32, THUMB_SIZE as u32, ColorType::Rgba8.into())
+        .write_image(
+            &out,
+            THUMB_SIZE as u32,
+            THUMB_SIZE as u32,
+            ColorType::Rgba8.into(),
+        )
         .ok()?;
     Some(png)
 }
@@ -358,7 +383,12 @@ mod tests {
             "Эскиз",
             FeatureKind::Sketch(Sketch::new(
                 Plane::TOP,
-                vec![SketchShape::Rect { x: 0.0, y: 0.0, w: 30.0, h: 20.0 }],
+                vec![SketchShape::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 30.0,
+                    h: 20.0,
+                }],
             )),
         );
         part.add(

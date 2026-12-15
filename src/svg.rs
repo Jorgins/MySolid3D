@@ -19,7 +19,14 @@ struct Mat {
 }
 
 impl Mat {
-    const IDENT: Mat = Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+    const IDENT: Mat = Mat {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        e: 0.0,
+        f: 0.0,
+    };
 
     /// Сначала `o`, потом `self`.
     fn mul(self, o: Mat) -> Mat {
@@ -34,7 +41,10 @@ impl Mat {
     }
 
     fn apply(&self, p: DVec2) -> DVec2 {
-        DVec2::new(self.a * p.x + self.c * p.y + self.e, self.b * p.x + self.d * p.y + self.f)
+        DVec2::new(
+            self.a * p.x + self.c * p.y + self.e,
+            self.b * p.x + self.d * p.y + self.f,
+        )
     }
 
     /// Во сколько раз преобразование в среднем меняет длины.
@@ -50,7 +60,10 @@ impl Mat {
 /// Числа в строке: через пробелы, запятые и знаки (`1.5.5` — это 1.5 и .5).
 fn numbers(s: &str) -> Vec<f64> {
     let mut out = Vec::new();
-    let mut r = Reader { s: s.as_bytes(), i: 0 };
+    let mut r = Reader {
+        s: s.as_bytes(),
+        i: 0,
+    };
     while let Some(v) = r.number() {
         out.push(v);
     }
@@ -64,7 +77,9 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn skip_sep(&mut self) {
-        while self.i < self.s.len() && (self.s[self.i].is_ascii_whitespace() || self.s[self.i] == b',') {
+        while self.i < self.s.len()
+            && (self.s[self.i].is_ascii_whitespace() || self.s[self.i] == b',')
+        {
             self.i += 1;
         }
     }
@@ -110,7 +125,12 @@ impl Reader<'_> {
             }
         }
         self.i = i;
-        std::str::from_utf8(&self.s[start..i]).ok()?.trim_start_matches(',').trim().parse().ok()
+        std::str::from_utf8(&self.s[start..i])
+            .ok()?
+            .trim_start_matches(',')
+            .trim()
+            .parse()
+            .ok()
     }
 
     /// Флаг дуги: один символ 0 или 1 (в сжатой записи они слитны с числами).
@@ -134,26 +154,82 @@ fn parse_transform(s: &str) -> Mat {
     let mut m = Mat::IDENT;
     let mut rest = s;
     while let Some(open) = rest.find('(') {
-        let name = rest[..open].trim().trim_start_matches(|c: char| c == ',' || c.is_whitespace());
-        let Some(close) = rest[open..].find(')') else { break };
+        let name = rest[..open]
+            .trim()
+            .trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+        let Some(close) = rest[open..].find(')') else {
+            break;
+        };
         let args = numbers(&rest[open + 1..open + close]);
         let t = match (name, args.as_slice()) {
-            ("translate", [x]) => Mat { e: *x, ..Mat::IDENT },
-            ("translate", [x, y, ..]) => Mat { e: *x, f: *y, ..Mat::IDENT },
-            ("scale", [k]) => Mat { a: *k, d: *k, ..Mat::IDENT },
-            ("scale", [kx, ky, ..]) => Mat { a: *kx, d: *ky, ..Mat::IDENT },
+            ("translate", [x]) => Mat {
+                e: *x,
+                ..Mat::IDENT
+            },
+            ("translate", [x, y, ..]) => Mat {
+                e: *x,
+                f: *y,
+                ..Mat::IDENT
+            },
+            ("scale", [k]) => Mat {
+                a: *k,
+                d: *k,
+                ..Mat::IDENT
+            },
+            ("scale", [kx, ky, ..]) => Mat {
+                a: *kx,
+                d: *ky,
+                ..Mat::IDENT
+            },
             ("rotate", [deg]) => {
                 let (s, c) = deg.to_radians().sin_cos();
-                Mat { a: c, b: s, c: -s, d: c, e: 0.0, f: 0.0 }
+                Mat {
+                    a: c,
+                    b: s,
+                    c: -s,
+                    d: c,
+                    e: 0.0,
+                    f: 0.0,
+                }
             }
             ("rotate", [deg, cx, cy, ..]) => {
                 let (s, c) = deg.to_radians().sin_cos();
-                let r = Mat { a: c, b: s, c: -s, d: c, e: 0.0, f: 0.0 };
-                Mat { e: *cx, f: *cy, ..Mat::IDENT }.mul(r).mul(Mat { e: -cx, f: -cy, ..Mat::IDENT })
+                let r = Mat {
+                    a: c,
+                    b: s,
+                    c: -s,
+                    d: c,
+                    e: 0.0,
+                    f: 0.0,
+                };
+                Mat {
+                    e: *cx,
+                    f: *cy,
+                    ..Mat::IDENT
+                }
+                .mul(r)
+                .mul(Mat {
+                    e: -cx,
+                    f: -cy,
+                    ..Mat::IDENT
+                })
             }
-            ("matrix", [a, b, c, d, e, f, ..]) => Mat { a: *a, b: *b, c: *c, d: *d, e: *e, f: *f },
-            ("skewX", [deg]) => Mat { c: deg.to_radians().tan(), ..Mat::IDENT },
-            ("skewY", [deg]) => Mat { b: deg.to_radians().tan(), ..Mat::IDENT },
+            ("matrix", [a, b, c, d, e, f, ..]) => Mat {
+                a: *a,
+                b: *b,
+                c: *c,
+                d: *d,
+                e: *e,
+                f: *f,
+            },
+            ("skewX", [deg]) => Mat {
+                c: deg.to_radians().tan(),
+                ..Mat::IDENT
+            },
+            ("skewY", [deg]) => Mat {
+                b: deg.to_radians().tan(),
+                ..Mat::IDENT
+            },
             _ => Mat::IDENT,
         };
         m = m.mul(t);
@@ -165,7 +241,9 @@ fn parse_transform(s: &str) -> Mat {
 /// Длина с единицами: (число, миллиметров в одной единице); проценты не поддерживаются.
 fn length(s: &str) -> Option<(f64, f64)> {
     let s = s.trim();
-    let end = s.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))).unwrap_or(s.len());
+    let end = s
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E')))
+        .unwrap_or(s.len());
     let (num, unit) = s.split_at(end);
     let value: f64 = num.parse().ok()?;
     let per = match unit.trim() {
@@ -183,7 +261,10 @@ fn length(s: &str) -> Option<(f64, f64)> {
 type Attrs = HashMap<String, String>;
 
 fn num(attrs: &Attrs, key: &str) -> f64 {
-    attrs.get(key).and_then(|v| numbers(v).first().copied()).unwrap_or(0.0)
+    attrs
+        .get(key)
+        .and_then(|v| numbers(v).first().copied())
+        .unwrap_or(0.0)
 }
 
 /// Одна ломаная и признак замкнутости — контур до перевода в фигуру эскиза.
@@ -193,7 +274,16 @@ struct Poly {
 }
 
 /// Точки дуги SVG (конечные параметры → центральные), без начальной точки.
-fn arc_points(from: DVec2, to: DVec2, rx: f64, ry: f64, rot_deg: f64, large: bool, sweep: bool, out: &mut Vec<DVec2>) {
+fn arc_points(
+    from: DVec2,
+    to: DVec2,
+    rx: f64,
+    ry: f64,
+    rot_deg: f64,
+    large: bool,
+    sweep: bool,
+    out: &mut Vec<DVec2>,
+) {
     let (mut rx, mut ry) = (rx.abs(), ry.abs());
     if from == to {
         return;
@@ -244,7 +334,9 @@ fn cubic(p0: DVec2, p1: DVec2, p2: DVec2, p3: DVec2, out: &mut Vec<DVec2>) {
     for i in 1..=steps {
         let t = i as f64 / steps as f64;
         let u = 1.0 - t;
-        out.push(p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t));
+        out.push(
+            p0 * (u * u * u) + p1 * (3.0 * u * u * t) + p2 * (3.0 * u * t * t) + p3 * (t * t * t),
+        );
     }
 }
 
@@ -260,7 +352,10 @@ fn quad(p0: DVec2, p1: DVec2, p2: DVec2, out: &mut Vec<DVec2>) {
 /// Разбор атрибута d: список ломаных (в координатах SVG).
 fn parse_path(d: &str) -> Vec<Poly> {
     let mut out: Vec<Poly> = Vec::new();
-    let mut r = Reader { s: d.as_bytes(), i: 0 };
+    let mut r = Reader {
+        s: d.as_bytes(),
+        i: 0,
+    };
     let (mut cur, mut start) = (DVec2::ZERO, DVec2::ZERO);
     let mut last_cubic: Option<DVec2> = None;
     let mut last_quad: Option<DVec2> = None;
@@ -299,11 +394,16 @@ fn parse_path(d: &str) -> Vec<Poly> {
                 continue;
             }
             b'M' => {
-                let (Some(x), Some(y)) = (r.number(), r.number()) else { break };
+                let (Some(x), Some(y)) = (r.number(), r.number()) else {
+                    break;
+                };
                 flush(&mut poly, &mut out);
                 cur = at(DVec2::new(x, y), cur);
                 start = cur;
-                poly = Some(Poly { pts: vec![cur], closed: false });
+                poly = Some(Poly {
+                    pts: vec![cur],
+                    closed: false,
+                });
                 // Дальше пары чисел без буквы — это L.
                 cmd = if rel { b'l' } else { b'L' };
                 last_cubic = None;
@@ -324,7 +424,12 @@ fn parse_path(d: &str) -> Vec<Poly> {
                         None => break,
                     },
                 };
-                poly.get_or_insert_with(|| Poly { pts: vec![cur], closed: false }).pts.push(to);
+                poly.get_or_insert_with(|| Poly {
+                    pts: vec![cur],
+                    closed: false,
+                })
+                .pts
+                .push(to);
                 cur = to;
                 last_cubic = None;
                 last_quad = None;
@@ -349,9 +454,16 @@ fn parse_path(d: &str) -> Vec<Poly> {
                     )
                 } else {
                     let c1 = last_cubic.map_or(cur, |l| cur * 2.0 - l);
-                    (c1, at(DVec2::new(v[0], v[1]), cur), at(DVec2::new(v[2], v[3]), cur))
+                    (
+                        c1,
+                        at(DVec2::new(v[0], v[1]), cur),
+                        at(DVec2::new(v[2], v[3]), cur),
+                    )
                 };
-                let p = poly.get_or_insert_with(|| Poly { pts: vec![cur], closed: false });
+                let p = poly.get_or_insert_with(|| Poly {
+                    pts: vec![cur],
+                    closed: false,
+                });
                 cubic(cur, c1, c2, to, &mut p.pts);
                 cur = to;
                 last_cubic = Some(c2);
@@ -370,22 +482,40 @@ fn parse_path(d: &str) -> Vec<Poly> {
                     break;
                 }
                 let (c1, to) = if upper == b'Q' {
-                    (at(DVec2::new(v[0], v[1]), cur), at(DVec2::new(v[2], v[3]), cur))
+                    (
+                        at(DVec2::new(v[0], v[1]), cur),
+                        at(DVec2::new(v[2], v[3]), cur),
+                    )
                 } else {
-                    (last_quad.map_or(cur, |l| cur * 2.0 - l), at(DVec2::new(v[0], v[1]), cur))
+                    (
+                        last_quad.map_or(cur, |l| cur * 2.0 - l),
+                        at(DVec2::new(v[0], v[1]), cur),
+                    )
                 };
-                let p = poly.get_or_insert_with(|| Poly { pts: vec![cur], closed: false });
+                let p = poly.get_or_insert_with(|| Poly {
+                    pts: vec![cur],
+                    closed: false,
+                });
                 quad(cur, c1, to, &mut p.pts);
                 cur = to;
                 last_quad = Some(c1);
                 last_cubic = None;
             }
             b'A' => {
-                let (Some(rx), Some(ry), Some(rot)) = (r.number(), r.number(), r.number()) else { break };
-                let (Some(large), Some(sweep)) = (r.flag(), r.flag()) else { break };
-                let (Some(x), Some(y)) = (r.number(), r.number()) else { break };
+                let (Some(rx), Some(ry), Some(rot)) = (r.number(), r.number(), r.number()) else {
+                    break;
+                };
+                let (Some(large), Some(sweep)) = (r.flag(), r.flag()) else {
+                    break;
+                };
+                let (Some(x), Some(y)) = (r.number(), r.number()) else {
+                    break;
+                };
                 let to = at(DVec2::new(x, y), cur);
-                let p = poly.get_or_insert_with(|| Poly { pts: vec![cur], closed: false });
+                let p = poly.get_or_insert_with(|| Poly {
+                    pts: vec![cur],
+                    closed: false,
+                });
                 arc_points(cur, to, rx, ry, rot, large, sweep, &mut p.pts);
                 cur = to;
                 last_cubic = None;
@@ -405,7 +535,11 @@ const SIMPLIFY_TOLERANCE: f64 = 0.015;
 fn dist_to_segment(p: DVec2, a: DVec2, b: DVec2) -> f64 {
     let d = b - a;
     let len2 = d.length_squared();
-    let t = if len2 < 1e-18 { 0.0 } else { ((p - a).dot(d) / len2).clamp(0.0, 1.0) };
+    let t = if len2 < 1e-18 {
+        0.0
+    } else {
+        ((p - a).dot(d) / len2).clamp(0.0, 1.0)
+    };
     (a + d * t - p).length()
 }
 
@@ -439,7 +573,13 @@ fn simplify(pts: Vec<DVec2>, closed: bool, eps: f64) -> Vec<DVec2> {
     if pts.len() < 5 {
         return pts;
     }
-    let far = (1..pts.len()).max_by(|&i, &j| (pts[i] - pts[0]).length().total_cmp(&(pts[j] - pts[0]).length())).unwrap_or(1);
+    let far = (1..pts.len())
+        .max_by(|&i, &j| {
+            (pts[i] - pts[0])
+                .length()
+                .total_cmp(&(pts[j] - pts[0]).length())
+        })
+        .unwrap_or(1);
     let mut first = simplify_open(&pts[..=far], eps);
     first.pop();
     let mut second: Vec<DVec2> = pts[far..].to_vec();
@@ -455,7 +595,10 @@ fn poly_shape(poly: &Poly, m: &Mat) -> Option<SketchShape> {
     let mut pts: Vec<DVec2> = Vec::with_capacity(poly.pts.len());
     for p in &poly.pts {
         let q = m.apply(*p);
-        if pts.last().is_none_or(|l| (*l - q).length() > MIN_SIZE * 2.0) {
+        if pts
+            .last()
+            .is_none_or(|l| (*l - q).length() > MIN_SIZE * 2.0)
+        {
             pts.push(q);
         }
     }
@@ -468,7 +611,10 @@ fn poly_shape(poly: &Poly, m: &Mat) -> Option<SketchShape> {
     if pts.len() < 2 || (closed && pts.len() < 3) {
         return None;
     }
-    Some(SketchShape::Path { points: pts.into_iter().map(PathPoint::new).collect(), closed })
+    Some(SketchShape::Path {
+        points: pts.into_iter().map(PathPoint::new).collect(),
+        closed,
+    })
 }
 
 /// Фигуры одного элемента SVG.
@@ -482,14 +628,25 @@ fn element_shapes(name: &str, attrs: &Attrs, m: &Mat) -> Vec<SketchShape> {
             }
         }
         "rect" => {
-            let (x, y, w, h) = (num(attrs, "x"), num(attrs, "y"), num(attrs, "width"), num(attrs, "height"));
+            let (x, y, w, h) = (
+                num(attrs, "x"),
+                num(attrs, "y"),
+                num(attrs, "width"),
+                num(attrs, "height"),
+            );
             if w > 0.0 && h > 0.0 {
-                let corners = [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(a, b)| DVec2::new(a, b));
+                let corners =
+                    [(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(a, b)| DVec2::new(a, b));
                 if m.axis_aligned() {
                     let q = corners.map(|p| m.apply(p));
                     let (lo, hi) = (q[0].min(q[2]), q[0].max(q[2]));
                     if hi.x - lo.x > MIN_SIZE && hi.y - lo.y > MIN_SIZE {
-                        out.push(SketchShape::Rect { x: lo.x, y: lo.y, w: hi.x - lo.x, h: hi.y - lo.y });
+                        out.push(SketchShape::Rect {
+                            x: lo.x,
+                            y: lo.y,
+                            w: hi.x - lo.x,
+                            h: hi.y - lo.y,
+                        });
                     }
                 } else {
                     out.extend(poly(corners.to_vec(), true));
@@ -500,11 +657,20 @@ fn element_shapes(name: &str, attrs: &Attrs, m: &Mat) -> Vec<SketchShape> {
             let c = m.apply(DVec2::new(num(attrs, "cx"), num(attrs, "cy")));
             let r = num(attrs, "r") * m.scale_factor();
             if r > MIN_SIZE {
-                out.push(SketchShape::Circle { cx: c.x, cy: c.y, r });
+                out.push(SketchShape::Circle {
+                    cx: c.x,
+                    cy: c.y,
+                    r,
+                });
             }
         }
         "ellipse" => {
-            let (cx, cy, rx, ry) = (num(attrs, "cx"), num(attrs, "cy"), num(attrs, "rx"), num(attrs, "ry"));
+            let (cx, cy, rx, ry) = (
+                num(attrs, "cx"),
+                num(attrs, "cy"),
+                num(attrs, "rx"),
+                num(attrs, "ry"),
+            );
             if rx > 0.0 && ry > 0.0 {
                 let pts = (0..96)
                     .map(|i| {
@@ -516,7 +682,10 @@ fn element_shapes(name: &str, attrs: &Attrs, m: &Mat) -> Vec<SketchShape> {
             }
         }
         "line" => {
-            let (a, b) = (DVec2::new(num(attrs, "x1"), num(attrs, "y1")), DVec2::new(num(attrs, "x2"), num(attrs, "y2")));
+            let (a, b) = (
+                DVec2::new(num(attrs, "x1"), num(attrs, "y1")),
+                DVec2::new(num(attrs, "x2"), num(attrs, "y2")),
+            );
             out.extend(poly(vec![a, b], false));
         }
         "polyline" | "polygon" => {
@@ -565,7 +734,11 @@ fn tags(text: &str) -> Vec<(String, bool, bool, Attrs)> {
         let self_closing = inner.ends_with('/');
         let body = inner.trim_start_matches('/').trim_end_matches('/');
         let name_end = body.find(|c: char| c.is_whitespace()).unwrap_or(body.len());
-        let name = body[..name_end].rsplit(':').next().unwrap_or("").to_string();
+        let name = body[..name_end]
+            .rsplit(':')
+            .next()
+            .unwrap_or("")
+            .to_string();
         out.push((name, closing, self_closing, attributes(&body[name_end..])));
     }
     out
@@ -577,7 +750,9 @@ fn attributes(s: &str) -> Attrs {
     while let Some(eq) = rest.find('=') {
         let key = rest[..eq].trim().to_string();
         let after = rest[eq + 1..].trim_start();
-        let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else { break };
+        let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+            break;
+        };
         let Some(end) = after[1..].find(q) else { break };
         map.insert(key, after[1..1 + end].to_string());
         rest = &after[end + 2..];
@@ -587,7 +762,9 @@ fn attributes(s: &str) -> Attrs {
 
 /// Читает SVG и возвращает фигуры эскиза: в миллиметрах, Y вверх, центр контуров — в начале координат.
 pub fn parse(text: &str) -> Result<Vec<SketchShape>, String> {
-    const SKIP: [&str; 7] = ["defs", "clipPath", "mask", "symbol", "marker", "pattern", "style"];
+    const SKIP: [&str; 7] = [
+        "defs", "clipPath", "mask", "symbol", "marker", "pattern", "style",
+    ];
     let mut stack: Vec<Mat> = vec![Mat::IDENT];
     let mut shapes: Vec<SketchShape> = Vec::new();
     let mut skip_depth = 0usize;
@@ -596,7 +773,10 @@ pub fn parse(text: &str) -> Result<Vec<SketchShape>, String> {
         if closing {
             if SKIP.contains(&name.as_str()) {
                 skip_depth = skip_depth.saturating_sub(1);
-            } else if skip_depth == 0 && stack.len() > 1 && (name == "g" || name == "svg" || name == "a") {
+            } else if skip_depth == 0
+                && stack.len() > 1
+                && (name == "g" || name == "svg" || name == "a")
+            {
                 stack.pop();
             }
             continue;
@@ -611,14 +791,19 @@ pub fn parse(text: &str) -> Result<Vec<SketchShape>, String> {
             continue;
         }
         let parent = *stack.last().unwrap_or(&Mat::IDENT);
-        let own = attrs.get("transform").map_or(Mat::IDENT, |t| parse_transform(t));
+        let own = attrs
+            .get("transform")
+            .map_or(Mat::IDENT, |t| parse_transform(t));
         match name.as_str() {
             "svg" => {
                 // Корень задаёт масштаб (единицы → мм) и разворот оси Y; вложенные svg просто группируют.
                 let mut m = parent;
                 if !root_seen {
                     root_seen = true;
-                    let vb = attrs.get("viewBox").map(|v| numbers(v)).filter(|v| v.len() == 4);
+                    let vb = attrs
+                        .get("viewBox")
+                        .map(|v| numbers(v))
+                        .filter(|v| v.len() == 4);
                     let width = attrs.get("width").and_then(|w| length(w));
                     let height = attrs.get("height").and_then(|h| length(h));
                     let per_unit = match (&vb, width, height) {
@@ -629,7 +814,14 @@ pub fn parse(text: &str) -> Result<Vec<SketchShape>, String> {
                     };
                     let (ox, oy) = vb.as_ref().map_or((0.0, 0.0), |v| (v[0], v[1]));
                     // y' = -(y - oy)·k: ось Y вверх.
-                    m = Mat { a: per_unit, b: 0.0, c: 0.0, d: -per_unit, e: -ox * per_unit, f: oy * per_unit };
+                    m = Mat {
+                        a: per_unit,
+                        b: 0.0,
+                        c: 0.0,
+                        d: -per_unit,
+                        e: -ox * per_unit,
+                        f: oy * per_unit,
+                    };
                 }
                 if !self_closing {
                     stack.push(m.mul(own));
@@ -682,17 +874,23 @@ mod tests {
         let shapes = parse(svg).unwrap();
         assert_eq!(shapes.len(), 2);
         // Габарит: x 10…85, y 10…30 (в SVG) — центр (47.5, 20) уходит в начало, размеры в мм сохраняются.
-        let SketchShape::Rect { x, y, w, h } = shapes[0] else { panic!("{:?}", shapes[0]) };
+        let SketchShape::Rect { x, y, w, h } = shapes[0] else {
+            panic!("{:?}", shapes[0])
+        };
         assert!(close(w, 40.0) && close(h, 20.0));
         assert!(close(x, 10.0 - 47.5) && close(y, -10.0), "{x} {y}");
-        let SketchShape::Circle { cx, r, .. } = shapes[1] else { panic!() };
+        let SketchShape::Circle { cx, r, .. } = shapes[1] else {
+            panic!()
+        };
         assert!(close(r, 5.0) && close(cx, 80.0 - 47.5));
     }
 
     #[test]
     fn y_axis_points_up() {
         let svg = r#"<svg viewBox="0 0 10 10" width="10mm" height="10mm"><path d="M0 0 L10 0 L10 4 Z"/></svg>"#;
-        let SketchShape::Path { points, closed } = &parse(svg).unwrap()[0] else { panic!() };
+        let SketchShape::Path { points, closed } = &parse(svg).unwrap()[0] else {
+            panic!()
+        };
         assert!(*closed && points.len() == 3);
         // В SVG вершина (10, 4) ниже линии y=0; в эскизе — наоборот, выше.
         assert!(points[2].y < points[0].y);
@@ -705,14 +903,27 @@ mod tests {
                      M 1 18 C 3 14, 6 14, 8 18 S 12 22, 14 18 Q 16 16 18 18"/></svg>"#;
         let shapes = parse(svg).unwrap();
         assert_eq!(shapes.len(), 3);
-        let SketchShape::Path { points, closed } = &shapes[0] else { panic!() };
+        let SketchShape::Path { points, closed } = &shapes[0] else {
+            panic!()
+        };
         assert!(*closed && points.len() == 4);
         // Окружность из двух дуг получилась замкнутым контуром примерно того же диаметра.
-        let SketchShape::Path { points, closed } = &shapes[1] else { panic!() };
-        let (lo, hi) = points.iter().fold((DVec2::splat(1e9), DVec2::splat(-1e9)), |(l, h), p| (l.min(p.pos()), h.max(p.pos())));
-        assert!(*closed && (hi.x - lo.x - 4.0).abs() < 0.05 && (hi.y - lo.y - 4.0).abs() < 0.05, "{lo} {hi}");
+        let SketchShape::Path { points, closed } = &shapes[1] else {
+            panic!()
+        };
+        let (lo, hi) = points
+            .iter()
+            .fold((DVec2::splat(1e9), DVec2::splat(-1e9)), |(l, h), p| {
+                (l.min(p.pos()), h.max(p.pos()))
+            });
+        assert!(
+            *closed && (hi.x - lo.x - 4.0).abs() < 0.05 && (hi.y - lo.y - 4.0).abs() < 0.05,
+            "{lo} {hi}"
+        );
         // Кривая не замкнута и сглажена многими точками.
-        let SketchShape::Path { points, closed } = &shapes[2] else { panic!() };
+        let SketchShape::Path { points, closed } = &shapes[2] else {
+            panic!()
+        };
         assert!(!*closed && points.len() > 20);
     }
 
@@ -723,10 +934,14 @@ mod tests {
             <rect transform="rotate(45)" width="5" height="5"/></svg>"#;
         let shapes = parse(svg).unwrap();
         assert_eq!(shapes.len(), 2);
-        let SketchShape::Rect { w, h, .. } = shapes[0] else { panic!() };
+        let SketchShape::Rect { w, h, .. } = shapes[0] else {
+            panic!()
+        };
         assert!(close(w, 10.0) && close(h, 10.0));
         // Повёрнутый квадрат — уже контур из четырёх точек.
-        assert!(matches!(&shapes[1], SketchShape::Path { points, closed: true } if points.len() == 4));
+        assert!(
+            matches!(&shapes[1], SketchShape::Path { points, closed: true } if points.len() == 4)
+        );
     }
 
     #[test]
@@ -737,13 +952,29 @@ mod tests {
             .map(|i| {
                 let t = std::f64::consts::TAU * i as f64 / n as f64;
                 let noise = if i % 2 == 0 { 0.002 } else { -0.002 };
-                format!("{:.4},{:.4}", (5.0 + noise) * t.cos() + 10.0, (5.0 + noise) * t.sin() + 10.0)
+                format!(
+                    "{:.4},{:.4}",
+                    (5.0 + noise) * t.cos() + 10.0,
+                    (5.0 + noise) * t.sin() + 10.0
+                )
             })
             .collect();
-        let svg = format!(r#"<svg width="20mm" height="20mm" viewBox="0 0 20 20"><polygon points="{}"/></svg>"#, pts.join(" "));
-        let SketchShape::Path { points, closed: true } = &parse(&svg).unwrap()[0] else { panic!() };
+        let svg = format!(
+            r#"<svg width="20mm" height="20mm" viewBox="0 0 20 20"><polygon points="{}"/></svg>"#,
+            pts.join(" ")
+        );
+        let SketchShape::Path {
+            points,
+            closed: true,
+        } = &parse(&svg).unwrap()[0]
+        else {
+            panic!()
+        };
         assert!(points.len() < 120, "{} точек", points.len());
-        let r = points.iter().map(|p| p.pos().length()).fold(0.0f64, f64::max);
+        let r = points
+            .iter()
+            .map(|p| p.pos().length())
+            .fold(0.0f64, f64::max);
         assert!((r - 5.0).abs() < 0.03, "радиус {r}");
     }
 

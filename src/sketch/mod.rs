@@ -9,8 +9,8 @@ pub use constraints::{Dim, DimMode, DimRef, ExtKey, Pick, Relation, StoredRelati
 pub use ops::{apply_sketch_op, shape_snap_points, OpKind, OpParams, SnapKind, SnapTargets};
 pub use regions::SketchRegion;
 pub use shape::{
-    arc_center, arc_mid, arc_radius, bulge_through, cubic_points, segment_points, PathPoint, Plane, SketchShape,
-    MIN_SIZE,
+    arc_center, arc_mid, arc_radius, bulge_through, cubic_points, segment_points, PathPoint, Plane,
+    SketchShape, MIN_SIZE,
 };
 
 use glam::{DVec2, DVec3};
@@ -36,7 +36,9 @@ pub enum RevolveAxis {
 impl From<RevolveAxis> for HelixAxis {
     fn from(ax: RevolveAxis) -> Self {
         match ax {
-            RevolveAxis::OtherSketchSegment(id, si, sg) => HelixAxis::OtherSketchSegment(id, si, sg),
+            RevolveAxis::OtherSketchSegment(id, si, sg) => {
+                HelixAxis::OtherSketchSegment(id, si, sg)
+            }
             RevolveAxis::Segment(si, sg) => HelixAxis::Segment(si, sg),
             RevolveAxis::SketchX => HelixAxis::SketchX,
             RevolveAxis::SketchY => HelixAxis::SketchY,
@@ -49,7 +51,9 @@ impl TryFrom<HelixAxis> for RevolveAxis {
     type Error = ();
     fn try_from(ax: HelixAxis) -> Result<Self, ()> {
         Ok(match ax {
-            HelixAxis::OtherSketchSegment(id, si, sg) => RevolveAxis::OtherSketchSegment(id, si, sg),
+            HelixAxis::OtherSketchSegment(id, si, sg) => {
+                RevolveAxis::OtherSketchSegment(id, si, sg)
+            }
             HelixAxis::Segment(si, sg) => RevolveAxis::Segment(si, sg),
             HelixAxis::SketchX => RevolveAxis::SketchX,
             HelixAxis::SketchY => RevolveAxis::SketchY,
@@ -87,10 +91,7 @@ pub enum HelixMode {
 /// При изменении предыдущих элементов плоскость эскиза обновляется вслед за опорой.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum SketchSupport {
-    Face {
-        point: DVec3,
-        normal: DVec3,
-    },
+    Face { point: DVec3, normal: DVec3 },
     DatumPlane(u64),
 }
 
@@ -212,7 +213,9 @@ impl Sketch {
     /// Замкнутые фигуры, из которых можно выбирать области вытягивания (линии построения не в счёт).
     #[allow(dead_code)]
     pub fn region_candidates(&self) -> Vec<usize> {
-        (0..self.shapes.len()).filter(|&i| !self.shapes[i].is_construction() && self.shapes[i].is_closed()).collect()
+        (0..self.shapes.len())
+            .filter(|&i| !self.shapes[i].is_construction() && self.shapes[i].is_closed())
+            .collect()
     }
 
     /// Области по умолчанию: внешние контуры и «острова» внутри отверстий (чётная вложенность).
@@ -221,19 +224,30 @@ impl Sketch {
         let list = self.region_candidates();
         list.iter()
             .copied()
-            .filter(|&i| list.iter().filter(|&&j| j != i && self.shapes[j].contains(&self.shapes[i])).count() % 2 == 0)
+            .filter(|&i| {
+                list.iter()
+                    .filter(|&&j| j != i && self.shapes[j].contains(&self.shapes[i]))
+                    .count()
+                    % 2
+                    == 0
+            })
             .collect()
     }
 
     /// Области, выбранные для операции; `None` — по умолчанию.
     pub fn regions_of(&self, feature: u64) -> Option<&[usize]> {
-        self.region_sel.iter().find(|(f, _)| *f == feature).map(|(_, l)| l.as_slice())
+        self.region_sel
+            .iter()
+            .find(|(f, _)| *f == feature)
+            .map(|(_, l)| l.as_slice())
     }
 
     /// Области, которые вытянет операция: выбранные или по умолчанию.
     #[allow(dead_code)]
     pub fn active_regions(&self, feature: u64) -> Vec<usize> {
-        self.regions_of(feature).map(<[usize]>::to_vec).unwrap_or_else(|| self.default_regions())
+        self.regions_of(feature)
+            .map(<[usize]>::to_vec)
+            .unwrap_or_else(|| self.default_regions())
     }
 
     /// Включает или выключает область `shape` в операции `feature`.
@@ -259,7 +273,10 @@ impl Sketch {
 
     /// Якори ограниченных областей, выбранных на чертеже для операции `feature`.
     pub fn region_anchors_of(&self, feature: u64) -> Option<&[DVec2]> {
-        self.region_anchors.iter().find(|(f, _)| *f == feature).map(|(_, l)| l.as_slice())
+        self.region_anchors
+            .iter()
+            .find(|(f, _)| *f == feature)
+            .map(|(_, l)| l.as_slice())
     }
 
     /// Возвращает все минимальные замкнутые области эскиза (с учётом пересечений и вложений).
@@ -286,13 +303,19 @@ impl Sketch {
         }
         if let Some(shape_ids) = self.regions_of(feature) {
             return (0..regs.len())
-                .filter(|&i| shape_ids.iter().any(|&si| self.shapes.get(si).is_some_and(|sh| {
-                    let o = sh.outline();
-                    shape::point_in_polygon(&o, regs[i].anchor)
-                })))
+                .filter(|&i| {
+                    shape_ids.iter().any(|&si| {
+                        self.shapes.get(si).is_some_and(|sh| {
+                            let o = sh.outline();
+                            shape::point_in_polygon(&o, regs[i].anchor)
+                        })
+                    })
+                })
                 .collect();
         }
-        (0..regs.len()).filter(|&i| regs[i].depth % 2 == 0).collect()
+        (0..regs.len())
+            .filter(|&i| regs[i].depth % 2 == 0)
+            .collect()
     }
 
     /// Переключает выбор ограниченной области по клику в точке `point` эскиза.
@@ -328,7 +351,10 @@ impl Sketch {
         self.region_sel.retain(|(f, _)| *f != feature);
         self.region_anchors.retain(|(f, _)| *f != feature);
         let anchors = if select {
-            self.extract_regions().into_iter().map(|r| r.anchor).collect()
+            self.extract_regions()
+                .into_iter()
+                .map(|r| r.anchor)
+                .collect()
         } else {
             Vec::new()
         };
@@ -413,10 +439,16 @@ impl Sketch {
         if !angle_deg.is_finite() || angle_deg <= 0.0 || angle_deg > 360.0 {
             return Err("угол вращения должен быть от 0° до 360°".into());
         }
-        let dir = axis_dir.try_normalize().ok_or("ось вращения имеет нулевую длину")?;
+        let dir = axis_dir
+            .try_normalize()
+            .ok_or("ось вращения имеет нулевую длину")?;
         let o2 = self.plane.to_local(axis_origin);
         let d2 = DVec2::new(dir.dot(self.plane.x), dir.dot(self.plane.y));
-        let in_plane_axis = d2.length() > 1e-6 && (axis_origin - self.plane.origin).dot(self.plane.normal()).abs() < 1e-3;
+        let in_plane_axis = d2.length() > 1e-6
+            && (axis_origin - self.plane.origin)
+                .dot(self.plane.normal())
+                .abs()
+                < 1e-3;
         let check_side = |pts: &[DVec2]| -> Result<(), String> {
             if !in_plane_axis {
                 return Ok(());
@@ -439,7 +471,11 @@ impl Sketch {
         };
 
         let profiles = self.selected_profiles_for_feature(feature)?;
-        let angle = if angle_deg >= 359.999 { None } else { Some(Angle::Degrees(angle_deg)) };
+        let angle = if angle_deg >= 359.999 {
+            None
+        } else {
+            Some(Angle::Degrees(angle_deg))
+        };
         let mut out = Vec::new();
         for (outer_wire, outer_pts, holes) in profiles {
             check_side(&outer_pts)?;
@@ -493,8 +529,11 @@ impl Sketch {
             }
         }
         if let Some(sel) = self.regions_of(feature) {
-            let filtered: Vec<(f64, f64, f64)> =
-                all.iter().filter(|(idx, ..)| sel.contains(idx)).map(|&(_, cx, cy, r)| (cx, cy, r)).collect();
+            let filtered: Vec<(f64, f64, f64)> = all
+                .iter()
+                .filter(|(idx, ..)| sel.contains(idx))
+                .map(|&(_, cx, cy, r)| (cx, cy, r))
+                .collect();
             if !filtered.is_empty() {
                 return filtered;
             }
@@ -507,7 +546,10 @@ impl Sketch {
             .map(|&(_, cx, cy, r)| (cx, cy, r))
             .collect();
         if non_constr.is_empty() {
-            all.drain(..).take(1).map(|(_, cx, cy, r)| (cx, cy, r)).collect()
+            all.drain(..)
+                .take(1)
+                .map(|(_, cx, cy, r)| (cx, cy, r))
+                .collect()
         } else {
             non_constr
         }
@@ -531,7 +573,9 @@ impl Sketch {
         if !turns.is_finite() || turns < 0.05 || turns > 200.0 {
             return Err("число витков должно быть от 0.05 до 200".into());
         }
-        let dir = axis_dir.try_normalize().ok_or("ось спирали имеет нулевую длину")?;
+        let dir = axis_dir
+            .try_normalize()
+            .ok_or("ось спирали имеет нулевую длину")?;
 
         match mode {
             HelixMode::OnCircle => {
@@ -539,7 +583,10 @@ impl Sketch {
                     return Err("диаметр сечения должен быть больше нуля".into());
                 }
                 if section_diameter >= pitch - 1e-4 {
-                    return Err("диаметр сечения должен быть меньше шага спирали (иначе витки перекроются)".into());
+                    return Err(
+                        "диаметр сечения должен быть меньше шага спирали (иначе витки перекроются)"
+                            .into(),
+                    );
                 }
                 let circles = self.active_circles_for_feature(feature);
                 if circles.is_empty() {
@@ -557,13 +604,17 @@ impl Sketch {
                 let mut out = Vec::new();
                 for (cx, cy, r) in circles {
                     if section_diameter * 0.5 >= r - 1e-4 {
-                        return Err("радиус сечения должен быть меньше радиуса базовой окружности".into());
+                        return Err(
+                            "радиус сечения должен быть меньше радиуса базовой окружности".into(),
+                        );
                     }
                     let c3 = self.plane.to_world(DVec2::new(cx, cy));
                     let axis_p0 = axis_origin + dir * (c3 - axis_origin).dot(dir);
-                    let (spine, t_start) = build_helix_wire(axis_p0, dir, base_u, pitch, turns, r, left_hand);
+                    let (spine, t_start) =
+                        build_helix_wire(axis_p0, dir, base_u, pitch, turns, r, left_hand);
                     let p0 = axis_p0 + base_u * r;
-                    let prof = Wire::from_edges([&Edge::circle(p0, t_start, section_diameter * 0.5)]);
+                    let prof =
+                        Wire::from_edges([&Edge::circle(p0, t_start, section_diameter * 0.5)]);
                     out.push(prof.sweep_along_pipe(&spine, false)?);
                 }
                 Ok(out)
@@ -572,7 +623,8 @@ impl Sketch {
                 let profiles = self.selected_profiles_for_feature(feature)?;
                 let mut out = Vec::new();
                 for (outer_wire, outer_pts, holes) in profiles {
-                    let (mut min_p, mut max_p) = (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
+                    let (mut min_p, mut max_p) =
+                        (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY));
                     for &p in &outer_pts {
                         min_p = min_p.min(p);
                         max_p = max_p.max(p);
@@ -589,7 +641,8 @@ impl Sketch {
                         );
                     }
                     let u = rad_vec / radius;
-                    let (spine, t_start) = build_helix_wire(axis_p0, dir, u, pitch, turns, radius, left_hand);
+                    let (spine, t_start) =
+                        build_helix_wire(axis_p0, dir, u, pitch, turns, radius, left_hand);
                     if self.plane.normal().dot(t_start).abs() < 0.12 {
                         return Err(
                             "плоскость профиля почти параллельна траектории спирали — нарисуйте профиль на перпендикулярной плоскости или выберите режим «По окружности»"
@@ -642,7 +695,9 @@ impl Sketch {
                         .filter(|&i| list.iter().any(|&pt| regs[i].contains_point(pt)))
                         .collect()
                 }
-                None => (0..regs.len()).filter(|&i| regs[i].depth % 2 == 0).collect(),
+                None => (0..regs.len())
+                    .filter(|&i| regs[i].depth % 2 == 0)
+                    .collect(),
             };
             if chosen.is_empty() {
                 return Err("не выбрано ни одной области эскиза".into());
@@ -664,17 +719,27 @@ impl Sketch {
             return Ok(out);
         }
 
-        let list: Vec<(usize, &SketchShape)> =
-            self.shapes.iter().enumerate().filter(|(_, s)| !s.is_construction()).collect();
+        let list: Vec<(usize, &SketchShape)> = self
+            .shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_construction())
+            .collect();
         if list.is_empty() {
             return Err("эскиз пуст".into());
         }
         if list.iter().any(|(_, s)| !s.is_closed()) {
-            return Err("в эскизе есть незамкнутый контур — завершите его щелчком по первой точке".into());
+            return Err(
+                "в эскизе есть незамкнутый контур — завершите его щелчком по первой точке".into(),
+            );
         }
         let n = list.len();
         let depth: Vec<usize> = (0..n)
-            .map(|i| (0..n).filter(|&j| j != i && list[j].1.contains(list[i].1)).count())
+            .map(|i| {
+                (0..n)
+                    .filter(|&j| j != i && list[j].1.contains(list[i].1))
+                    .count()
+            })
             .collect();
         let regions = self.regions_of(feature);
         let chosen: Vec<usize> = (0..n)
@@ -736,7 +801,12 @@ impl Sketch {
         self.prisms_on_plane(&base_plane, dir, feature)
     }
 
-    fn prisms_on_plane(&self, plane: &Plane, dir: DVec3, feature: u64) -> Result<Vec<Shape>, String> {
+    fn prisms_on_plane(
+        &self,
+        plane: &Plane,
+        dir: DVec3,
+        feature: u64,
+    ) -> Result<Vec<Shape>, String> {
         if let Some(anchors) = self.region_anchors_of(feature) {
             if anchors.is_empty() {
                 return Err("не выбрано ни одной области эскиза".into());
@@ -766,7 +836,11 @@ impl Sketch {
     }
 
     fn has_crossings_between_shapes(&self) -> bool {
-        let non_constr: Vec<&SketchShape> = self.shapes.iter().filter(|s| !s.is_construction()).collect();
+        let non_constr: Vec<&SketchShape> = self
+            .shapes
+            .iter()
+            .filter(|s| !s.is_construction())
+            .collect();
         if non_constr.len() < 2 {
             return false;
         }
@@ -793,7 +867,9 @@ impl Sketch {
             Some(list) => (0..regs.len())
                 .filter(|&i| list.iter().any(|&pt| regs[i].contains_point(pt)))
                 .collect(),
-            None => (0..regs.len()).filter(|&i| regs[i].depth % 2 == 0).collect(),
+            None => (0..regs.len())
+                .filter(|&i| regs[i].depth % 2 == 0)
+                .collect(),
         };
         if chosen.is_empty() {
             return Err("не выбрано ни одной области эскиза".into());
@@ -822,19 +898,34 @@ impl Sketch {
         Ok(out)
     }
 
-    fn prisms_on(&self, plane: &Plane, dir: DVec3, regions: Option<&[usize]>) -> Result<Vec<Shape>, String> {
+    fn prisms_on(
+        &self,
+        plane: &Plane,
+        dir: DVec3,
+        regions: Option<&[usize]>,
+    ) -> Result<Vec<Shape>, String> {
         // Линии построения в тело не входят.
-        let list: Vec<(usize, &SketchShape)> =
-            self.shapes.iter().enumerate().filter(|(_, s)| !s.is_construction()).collect();
+        let list: Vec<(usize, &SketchShape)> = self
+            .shapes
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_construction())
+            .collect();
         if list.is_empty() {
             return Err("эскиз пуст".into());
         }
         if list.iter().any(|(_, s)| !s.is_closed()) {
-            return Err("в эскизе есть незамкнутый контур — завершите его щелчком по первой точке".into());
+            return Err(
+                "в эскизе есть незамкнутый контур — завершите его щелчком по первой точке".into(),
+            );
         }
         let n = list.len();
         let depth: Vec<usize> = (0..n)
-            .map(|i| (0..n).filter(|&j| j != i && list[j].1.contains(list[i].1)).count())
+            .map(|i| {
+                (0..n)
+                    .filter(|&j| j != i && list[j].1.contains(list[i].1))
+                    .count()
+            })
             .collect();
         let chosen: Vec<usize> = (0..n)
             .filter(|&i| match regions {
@@ -898,7 +989,11 @@ fn sweep_profile_along(
 
 /// Произвольный единичный вектор, перпендикулярный `dir`.
 fn any_perp_unit(dir: DVec3) -> DVec3 {
-    let ref_v = if dir.z.abs() < 0.9 { DVec3::Z } else { DVec3::X };
+    let ref_v = if dir.z.abs() < 0.9 {
+        DVec3::Z
+    } else {
+        DVec3::X
+    };
     dir.cross(ref_v).normalize()
 }
 

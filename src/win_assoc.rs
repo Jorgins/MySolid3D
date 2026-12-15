@@ -54,7 +54,12 @@ mod imp {
 
     #[link(name = "shell32")]
     extern "system" {
-        fn SHChangeNotify(wEventId: i32, uFlags: u32, dwItem1: *const c_void, dwItem2: *const c_void);
+        fn SHChangeNotify(
+            wEventId: i32,
+            uFlags: u32,
+            dwItem1: *const c_void,
+            dwItem2: *const c_void,
+        );
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -66,23 +71,43 @@ mod imp {
         let name_w = name.map(to_wide);
         let name_ptr = name_w.as_ref().map_or(ptr::null(), |v| v.as_ptr());
         let mut hkey: HKEY = ptr::null_mut();
-        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key_w.as_ptr(), 0, KEY_READ, &mut hkey) };
         if rc != 0 {
             return None;
         }
         let mut kind = 0u32;
         let mut bytes = 0u32;
-        let rc2 = unsafe { RegQueryValueExW(hkey, name_ptr, ptr::null_mut(), &mut kind, ptr::null_mut(), &mut bytes) };
+        let rc2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_ptr,
+                ptr::null_mut(),
+                &mut kind,
+                ptr::null_mut(),
+                &mut bytes,
+            )
+        };
         let out = if rc2 == 0 && (kind == REG_SZ || kind == 2) && bytes >= 2 {
             let mut buf = vec![0u16; (bytes as usize + 1) / 2];
             let mut b = (buf.len() * 2) as u32;
             let rc3 = unsafe {
-                RegQueryValueExW(hkey, name_ptr, ptr::null_mut(), &mut kind, buf.as_mut_ptr() as *mut u8, &mut b)
+                RegQueryValueExW(
+                    hkey,
+                    name_ptr,
+                    ptr::null_mut(),
+                    &mut kind,
+                    buf.as_mut_ptr() as *mut u8,
+                    &mut b,
+                )
             };
             if rc3 == 0 {
                 let len = (b as usize / 2).min(buf.len());
                 let slice = &buf[..len];
-                let trimmed = slice.iter().position(|&c| c == 0).map_or(slice, |i| &slice[..i]);
+                let trimmed = slice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .map_or(slice, |i| &slice[..i]);
                 Some(String::from_utf16_lossy(trimmed))
             } else {
                 None
@@ -117,7 +142,9 @@ mod imp {
             )
         };
         if rc != 0 {
-            return Err(format!("не удалось открыть ключ реестра {subkey} (код {rc})"));
+            return Err(format!(
+                "не удалось открыть ключ реестра {subkey} (код {rc})"
+            ));
         }
         let rc2 = unsafe {
             RegSetValueExW(
@@ -131,7 +158,9 @@ mod imp {
         };
         unsafe { RegCloseKey(hkey) };
         if rc2 != 0 {
-            return Err(format!("не удалось записать ключ реестра {subkey} (код {rc2})"));
+            return Err(format!(
+                "не удалось записать ключ реестра {subkey} (код {rc2})"
+            ));
         }
         Ok(true)
     }
@@ -166,7 +195,11 @@ mod imp {
         changed |= write_named_sz(r"Software\Classes\.ms3d", None, "MySolid3D.Part")?;
         changed |= write_named_sz(r"Software\Classes\MySolid3D.Part", None, "Деталь MySolid3D")?;
         changed |= write_named_sz(r"Software\Classes\MySolid3D.Part\DefaultIcon", None, &icon)?;
-        changed |= write_named_sz(r"Software\Classes\MySolid3D.Part\shell\open\command", None, &cmd)?;
+        changed |= write_named_sz(
+            r"Software\Classes\MySolid3D.Part\shell\open\command",
+            None,
+            &cmd,
+        )?;
 
         if let Some(dll) = find_thumb_dll(&exe) {
             let dll_path = std::path::absolute(&dll).unwrap_or(dll);

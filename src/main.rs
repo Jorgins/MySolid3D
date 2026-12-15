@@ -6,6 +6,7 @@ mod cad_worker;
 mod camera;
 mod commands;
 mod export;
+mod sldprt;
 mod mesh;
 mod model;
 mod render;
