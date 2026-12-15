@@ -35,8 +35,12 @@ const MAX_BODY: usize = 16 * 1024 * 1024;
 
 /// Запускает сервер на `port`. Запросы приходят в возвращённый канал и разбираются в потоке интерфейса
 /// (ядро OpenCascade не потокобезопасно); `ctx` будит интерфейс, когда пришёл запрос.
-pub fn start(port: u16, ctx: eframe::egui::Context) -> Result<(ApiServer, mpsc::Receiver<ApiRequest>), String> {
-    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("порт {port} занят или недоступен: {e}"))?;
+pub fn start(
+    port: u16,
+    ctx: eframe::egui::Context,
+) -> Result<(ApiServer, mpsc::Receiver<ApiRequest>), String> {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .map_err(|e| format!("порт {port} занят или недоступен: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let (tx, rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
@@ -63,7 +67,12 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn respond(stream: &mut TcpStream, status: &str, content_type: &str, body: &str) -> std::io::Result<()> {
+fn respond(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &str,
+) -> std::io::Result<()> {
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
         body.len()
@@ -100,7 +109,11 @@ fn handle(
             break p;
         }
         if buf.len() > 64 * 1024 {
-            return json_error(&mut stream, "431 Request Header Fields Too Large", "слишком длинные заголовки");
+            return json_error(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                "слишком длинные заголовки",
+            );
         }
     };
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
@@ -111,29 +124,66 @@ fn handle(
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
-    let header = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str());
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
 
     // Защита от управления из браузера: чужой Origin и подмена хоста (DNS rebinding) не допускаются.
     let host_ok = header("host").is_some_and(|h| {
         let h = h.to_ascii_lowercase();
-        [format!("127.0.0.1:{port}"), format!("localhost:{port}"), "127.0.0.1".into(), "localhost".into()].contains(&h)
+        [
+            format!("127.0.0.1:{port}"),
+            format!("localhost:{port}"),
+            "127.0.0.1".into(),
+            "localhost".into(),
+        ]
+        .contains(&h)
     });
     if header("origin").is_some() || !host_ok {
-        return json_error(&mut stream, "403 Forbidden", "запросы из браузера и с чужим хостом не принимаются");
+        return json_error(
+            &mut stream,
+            "403 Forbidden",
+            "запросы из браузера и с чужим хостом не принимаются",
+        );
     }
 
     match (method, path.split('?').next().unwrap_or("")) {
-        ("GET", "/" | "/help") => respond(&mut stream, "200 OK", "text/markdown; charset=utf-8", HELP),
-        ("GET", "/health") => respond(&mut stream, "200 OK", "application/json", r#"{"ok":true,"app":"MySolid3D"}"#),
+        ("GET", "/" | "/help") => {
+            respond(&mut stream, "200 OK", "text/markdown; charset=utf-8", HELP)
+        }
+        ("GET", "/health") => respond(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            r#"{"ok":true,"app":"MySolid3D"}"#,
+        ),
         ("POST", "/api") => {
-            if !header("content-type").is_some_and(|t| t.to_ascii_lowercase().contains("application/json")) {
-                return json_error(&mut stream, "415 Unsupported Media Type", "нужен заголовок Content-Type: application/json");
+            if !header("content-type")
+                .is_some_and(|t| t.to_ascii_lowercase().contains("application/json"))
+            {
+                return json_error(
+                    &mut stream,
+                    "415 Unsupported Media Type",
+                    "нужен заголовок Content-Type: application/json",
+                );
             }
-            let Some(length) = header("content-length").and_then(|v| v.parse::<usize>().ok()) else {
-                return json_error(&mut stream, "411 Length Required", "нужен заголовок Content-Length");
+            let Some(length) = header("content-length").and_then(|v| v.parse::<usize>().ok())
+            else {
+                return json_error(
+                    &mut stream,
+                    "411 Length Required",
+                    "нужен заголовок Content-Length",
+                );
             };
             if length > MAX_BODY {
-                return json_error(&mut stream, "413 Payload Too Large", "слишком большой запрос (максимум 16 МБ)");
+                return json_error(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "слишком большой запрос (максимум 16 МБ)",
+                );
             }
             let mut body: Vec<u8> = buf[header_end + 4..].to_vec();
             while body.len() < length {
@@ -145,17 +195,37 @@ fn handle(
             }
             body.truncate(length);
             let (reply_tx, reply_rx) = mpsc::channel();
-            let request = ApiRequest { body: String::from_utf8_lossy(&body).into_owned(), reply: reply_tx };
+            let request = ApiRequest {
+                body: String::from_utf8_lossy(&body).into_owned(),
+                reply: reply_tx,
+            };
             if tx.send(request).is_err() {
-                return json_error(&mut stream, "503 Service Unavailable", "программа закрывается");
+                return json_error(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "программа закрывается",
+                );
             }
             ctx.request_repaint();
             match reply_rx.recv_timeout(Duration::from_secs(600)) {
-                Ok(answer) => respond(&mut stream, "200 OK", "application/json; charset=utf-8", &answer),
-                Err(_) => json_error(&mut stream, "504 Gateway Timeout", "программа не ответила вовремя"),
+                Ok(answer) => respond(
+                    &mut stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    &answer,
+                ),
+                Err(_) => json_error(
+                    &mut stream,
+                    "504 Gateway Timeout",
+                    "программа не ответила вовремя",
+                ),
             }
         }
         ("OPTIONS", _) => json_error(&mut stream, "403 Forbidden", "CORS не поддерживается"),
-        _ => json_error(&mut stream, "404 Not Found", "есть только GET /, GET /health и POST /api"),
+        _ => json_error(
+            &mut stream,
+            "404 Not Found",
+            "есть только GET /, GET /health и POST /api",
+        ),
     }
 }
