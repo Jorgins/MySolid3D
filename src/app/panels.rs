@@ -185,8 +185,16 @@ impl App {
                 ui.close();
             }
             if ui
-                .button("Добавить объект из .ms3d…")
-                .on_hover_text("Вставить тело из другого файла .ms3d как отдельный объект для булевых операций")
+                .button("Импорт из SolidWorks (.sldprt, .sldasm)…")
+                .on_hover_text("Открыть 3D-модель из файла SolidWorks 2015+ для просмотра, доработки и экспорта")
+                .clicked()
+            {
+                self.import_solidworks_file();
+                ui.close();
+            }
+            if ui
+                .button("Добавить объект из файла (.ms3d, .sldprt)…")
+                .on_hover_text("Вставить тело из файла .ms3d или SolidWorks (.sldprt/.sldasm) как отдельный объект")
                 .clicked()
             {
                 self.import_part_object();
@@ -696,6 +704,56 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if cancel {
             self.ask_exit = false;
+        }
+    }
+
+    /// Диалог выбора режима импорта файла SolidWorks (единый 3D-объект или дерево создания).
+    pub(super) fn sld_import_window(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.sld_import_prompt.as_ref() else {
+            return;
+        };
+        let path = prompt.path.clone();
+        let into_current = prompt.into_current;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("деталь SolidWorks");
+        let mut choice: Option<bool> = None;
+        let mut cancel = false;
+        egui::Window::new("Импорт из SolidWorks")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_max_width(420.0);
+                ui.label(format!("Файл: «{file_name}»"));
+                ui.add_space(4.0);
+                ui.label(
+                    "Выберите способ импорта:\n\
+                     • Единый 3D-объект — точная форма граней из SolidWorks (подходит для булевых операций и экспорта).\n\
+                     • Дерево создания — эскизы, вытягивания, вырезы, скругления и фаски для редактирования.",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Единый 3D-объект").clicked() {
+                        choice = Some(false);
+                    }
+                    if ui.button("Дерево создания").clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button("Отмена").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if let Some(as_tree) = choice {
+            self.sld_import_prompt = None;
+            self.execute_solidworks_import(&path, as_tree, into_current);
+        } else if cancel {
+            self.sld_import_prompt = None;
         }
     }
 
@@ -1867,41 +1925,20 @@ impl App {
             FeatureKind::ImportBody {
                 offset, rotate_deg, ..
             } => {
-                ui.strong("Смещение (мм)");
-                for (axis_name, i) in [("X", 0usize), ("Y", 1), ("Z", 2)] {
-                    ui.horizontal(|ui| {
-                        ui.label(axis_name);
-                        changed |= ui
-                            .add(
-                                drag_value(&mut offset[i])
-                                    .speed(0.5)
-                                    .max_decimals(2)
-                                    .suffix(" мм"),
-                            )
-                            .changed();
-                    });
-                }
+                changed |= edit_transform_controls(ui, offset, rotate_deg);
+            }
+            FeatureKind::ImportSolidWorks {
+                faces,
+                separate,
+                offset,
+                rotate_deg,
+            } => {
+                ui.weak(format!("Граней SolidWorks: {}", faces.len()));
+                changed |= ui
+                    .checkbox(separate, "Результат как отдельное тело")
+                    .changed();
                 ui.add_space(4.0);
-                ui.strong("Поворот (°)");
-                for (axis_name, i) in [("X", 0usize), ("Y", 1), ("Z", 2)] {
-                    ui.horizontal(|ui| {
-                        ui.label(axis_name);
-                        changed |= ui
-                            .add(
-                                drag_value(&mut rotate_deg[i])
-                                    .speed(1.0)
-                                    .range(-360.0..=360.0)
-                                    .max_decimals(1)
-                                    .suffix("°"),
-                            )
-                            .changed();
-                    });
-                }
-                if ui.small_button("Сбросить положение").clicked() {
-                    *offset = [0.0; 3];
-                    *rotate_deg = [0.0; 3];
-                    changed = true;
-                }
+                changed |= edit_transform_controls(ui, offset, rotate_deg);
             }
         }
         if changed {
@@ -1917,7 +1954,8 @@ impl App {
                 | FeatureKind::Sketch(_)
                 | FeatureKind::Plane(_)
                 | FeatureKind::Boolean { .. }
-                | FeatureKind::ImportBody { .. } => {}
+                | FeatureKind::ImportBody { .. }
+                | FeatureKind::ImportSolidWorks { .. } => {}
             }
         }
         if editing.is_none() {
@@ -2022,4 +2060,44 @@ fn collect_sketch_axes(part: &Part, before_id: u64, sketch: u64) -> Vec<(HelixAx
     opts.push((HelixAxis::SketchX, "Ось X эскиза".to_string()));
     opts.push((HelixAxis::GlobalZ, "Глобальная ось Z".to_string()));
     opts
+}
+
+fn edit_transform_controls(ui: &mut egui::Ui, offset: &mut [f64; 3], rotate_deg: &mut [f64; 3]) -> bool {
+    let mut changed = false;
+    ui.strong("Смещение (мм)");
+    for (axis_name, i) in [("X", 0usize), ("Y", 1), ("Z", 2)] {
+        ui.horizontal(|ui| {
+            ui.label(axis_name);
+            changed |= ui
+                .add(
+                    drag_value(&mut offset[i])
+                        .speed(0.5)
+                        .max_decimals(2)
+                        .suffix(" мм"),
+                )
+                .changed();
+        });
+    }
+    ui.add_space(4.0);
+    ui.strong("Поворот (°)");
+    for (axis_name, i) in [("X", 0usize), ("Y", 1), ("Z", 2)] {
+        ui.horizontal(|ui| {
+            ui.label(axis_name);
+            changed |= ui
+                .add(
+                    drag_value(&mut rotate_deg[i])
+                        .speed(1.0)
+                        .range(-360.0..=360.0)
+                        .max_decimals(1)
+                        .suffix("°"),
+                )
+                .changed();
+        });
+    }
+    if ui.small_button("Сбросить положение").clicked() {
+        *offset = [0.0; 3];
+        *rotate_deg = [0.0; 3];
+        changed = true;
+    }
+    changed
 }

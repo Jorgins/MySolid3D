@@ -287,6 +287,16 @@ pub enum FeatureKind {
         #[serde(default)]
         rotate_deg: [f64; 3],
     },
+    /// Импортированная из файла SolidWorks (`.sldprt`, `.sldasm`) B-Rep геометрия.
+    ImportSolidWorks {
+        faces: Vec<crate::sldprt::FacePatch>,
+        #[serde(default)]
+        separate: bool,
+        #[serde(default)]
+        offset: [f64; 3],
+        #[serde(default)]
+        rotate_deg: [f64; 3],
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -974,6 +984,13 @@ impl Part {
                 FeatureKind::ImportBody { .. } => {
                     bodies.push((f.id, f.name.clone()));
                 }
+                FeatureKind::ImportSolidWorks { separate, .. } => {
+                    if *separate {
+                        bodies.push((f.id, f.name.clone()));
+                    } else {
+                        has_main = true;
+                    }
+                }
                 FeatureKind::Boolean {
                     target,
                     tool,
@@ -1262,6 +1279,15 @@ impl Part {
                 } else {
                     0
                 };
+            }
+            FeatureKind::ImportSolidWorks {
+                faces,
+                separate,
+                offset,
+                rotate_deg,
+            } => {
+                let counts: usize = faces.iter().map(|f| f.vertices.len() + f.triangles.len()).sum();
+                return hash_serde(&(faces.len(), counts, separate, offset, rotate_deg));
             }
             _ => {}
         }
@@ -1559,6 +1585,18 @@ impl Part {
                 bodies.insert(id, transformed);
                 Ok(())
             }
+            FeatureKind::ImportSolidWorks {
+                faces,
+                separate,
+                offset,
+                rotate_deg,
+            } => {
+                let (verts, tris) = crate::mesh::RenderMesh::sld_welded_mesh(faces, *offset, *rotate_deg);
+                let shape = Shape::from_mesh(&verts, &tris)
+                    .map_err(|e| format!("не удалось построить 3D-тело из SolidWorks: {e}"))?;
+                push_solid_result(id, shape, *separate, main_body, bodies);
+                Ok(())
+            }
             FeatureKind::Boolean {
                 op,
                 target,
@@ -1741,6 +1779,7 @@ impl CadEngine {
                     }
                     built += 1;
                 }
+                let had_body_before = main_body.is_some() || !bodies.is_empty();
                 let mut next_main = main_body.clone();
                 let mut next_bodies = bodies.clone();
                 let step_res = part.apply_step(i, &mut next_main, &mut next_bodies);
@@ -1753,6 +1792,15 @@ impl CadEngine {
                     }
                     Err(e) => Err(e),
                 };
+                let precomputed_mesh = if !had_body_before && result.is_ok() {
+                    if let FeatureKind::ImportSolidWorks { faces, offset, rotate_deg, .. } = &part.features[i].kind {
+                        Some(Arc::new(RenderMesh::from_sld_faces(faces, *offset, *rotate_deg)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 // Ключ считаем заново: скругление могло переставить свои рёбра.
                 let key = part.feature_key(i);
                 let saved_bodies = bodies.iter().map(|(&k, v)| (k, v.clone())).collect();
@@ -1762,7 +1810,7 @@ impl CadEngine {
                     result,
                     main_body: main_body.clone(),
                     bodies: saved_bodies,
-                    mesh: None,
+                    mesh: precomputed_mesh,
                 });
             } else {
                 main_body = self.cache.0[i].main_body.clone();
@@ -6615,5 +6663,63 @@ mod tests {
         .unwrap();
         s.solve_relations(&[]);
         assert!(s.pick_pos(Pick::Mid(0, 0)).unwrap().length() < 1e-9);
+    }
+
+    #[test]
+    fn solidworks_import_builds_solid_mesh_and_roundtrips() {
+        let _kernel = kernel();
+        // 1. Синтетический патч SolidWorks: куб/пластина 20×10×4 через Shape::from_mesh и RenderMesh::from_sld_faces.
+        let faces = vec![crate::sldprt::FacePatch {
+            vertices: vec![[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 10.0, 0.0], [20.0, 10.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            triangles: vec![[0, 1, 2], [2, 1, 3]],
+        }];
+        let preview = RenderMesh::from_sld_faces(&faces, [5.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        assert_eq!(preview.faces.len(), 1);
+        assert!(preview.faces[0].planar);
+        let (lo, hi) = preview.bounds.unwrap();
+        assert!((lo - DVec3::new(5.0, 0.0, 0.0)).length() < 1e-6);
+        assert!((hi - DVec3::new(25.0, 10.0, 0.0)).length() < 1e-6);
+
+        // 2. Реальные файлы SolidWorks в папке import/ (если присутствуют в рабочем дереве).
+        let import_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("import");
+        if import_dir.exists() {
+            for name in [
+                "1.SLDPRT",
+                "Корпус_040324.SLDPRT",
+                "Курок сканера.SLDPRT",
+                "Дверка посудомойки Bosh.SLDPRT",
+                "WiFi_LoRa_32V3,_ESP32S3_+_SX1262_LoRa_Node,_Meshtastic_and_LoRaWAN.SLDPRT",
+            ] {
+                let p = import_dir.join(name);
+                if !p.exists() {
+                    continue;
+                }
+                let imp = crate::sldprt::import_solidworks(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let mut part = TestPart::default();
+                part.add(
+                    name,
+                    FeatureKind::ImportSolidWorks {
+                        faces: imp.faces,
+                        separate: false,
+                        offset: [0.0; 3],
+                        rotate_deg: [0.0; 3],
+                    },
+                );
+                let shape = part.rebuild(None).expect("должно построиться B-Rep тело SolidWorks");
+                assert!(shape.faces().next().is_some(), "{name}");
+                let mesh = part.mesh(None);
+                assert!(!mesh.faces.is_empty(), "{name}");
+                assert!(!mesh.edge_lines.is_empty(), "{name}");
+                assert!(mesh.bounds.is_some(), "{name}");
+
+                // Сохранение и повторная загрузка через .ms3d JSON.
+                if name == "1.SLDPRT" {
+                    let json = serde_json::to_string(&part.part).unwrap();
+                    let mut reloaded: TestPart = serde_json::from_str::<Part>(&json).unwrap().into();
+                    assert!(reloaded.rebuild(None).is_some(), "{name}");
+                }
+            }
+        }
     }
 }

@@ -776,6 +776,53 @@ impl Shape {
         }
     }
 
+    /// Строит B-Rep форму (`Solid` для замкнутой оболочки или `Shell`/`Compound`) из треугольной сетки.
+    pub fn from_mesh(vertices: &[DVec3], triangles: &[[usize; 3]]) -> Result<Self, Error> {
+        let mut valid_tris: Vec<[i32; 3]> = Vec::with_capacity(triangles.len());
+        for &[a, b, c] in triangles {
+            if a >= vertices.len() || b >= vertices.len() || c >= vertices.len() || a == b || b == c || a == c {
+                continue;
+            }
+            let area2 = (vertices[b] - vertices[a]).cross(vertices[c] - vertices[a]).length_squared();
+            if area2 > 1e-18 {
+                valid_tris.push([a as i32 + 1, b as i32 + 1, c as i32 + 1]);
+            }
+        }
+        if vertices.is_empty() || valid_tris.is_empty() {
+            return Err(Error::MeshShapeFailed);
+        }
+        let mut poly = ffi::poly::Triangulation_new(vertices.len() as i32, valid_tris.len() as i32, false, false);
+        for (i, &p) in vertices.iter().enumerate() {
+            poly.pin_mut().SetNode(i as i32 + 1, &make_point(p));
+        }
+        for (i, &[a, b, c]) in valid_tris.iter().enumerate() {
+            let tri = ffi::poly::Triangle_new(a, b, c);
+            poly.pin_mut().SetTriangle(i as i32 + 1, &tri);
+        }
+        let handle = ffi::poly::Handle_Poly_Triangulation_new(poly);
+        let mut maker = ffi::b_rep_builder_api::BRepBuilderAPI_MakeShapeOnMesh_new(&handle);
+        maker.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
+        if !maker.IsDone() {
+            return Err(Error::MeshShapeFailed);
+        }
+        let raw = Self::from_shape(maker.pin_mut().Shape());
+        if raw.inner.is_null() {
+            return Err(Error::MeshShapeFailed);
+        }
+        if raw.shape_type() == ShapeType::Shell {
+            let shell = ffi::topo_ds::TopoDS::Shell(&raw.inner);
+            let mut solid_maker = ffi::b_rep_builder_api::BRepBuilderAPI_MakeSolid_new(shell);
+            solid_maker.pin_mut().Build(&ffi::message::Message_ProgressRange_new());
+            if solid_maker.IsDone() {
+                let solid = Self::from_shape(solid_maker.pin_mut().Shape());
+                if !solid.inner.is_null() {
+                    return Ok(solid);
+                }
+            }
+        }
+        Ok(raw)
+    }
+
     #[must_use]
     pub fn clean(&self) -> Self {
         let mut upgrader = ffi::shape_upgrade::UnifySameDomain_new(&self.inner, true, true, true);

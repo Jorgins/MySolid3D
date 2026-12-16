@@ -1014,7 +1014,8 @@ impl App {
                 FeatureKind::Sketch(_)
                 | FeatureKind::Plane(_)
                 | FeatureKind::Boolean { .. }
-                | FeatureKind::ImportBody { .. } => {}
+                | FeatureKind::ImportBody { .. }
+                | FeatureKind::ImportSolidWorks { .. } => {}
             }
         }
     }

@@ -75,6 +75,7 @@ fn collect_update(
             | FeatureKind::Cut { .. }
             | FeatureKind::Boolean { .. }
             | FeatureKind::ImportBody { .. }
+            | FeatureKind::ImportSolidWorks { .. }
             | FeatureKind::Plane(_) => {}
         }
     }

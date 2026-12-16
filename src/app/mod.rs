@@ -421,8 +421,50 @@ pub struct App {
     section_cache: Option<(u64, Plane, crate::mesh::PlaneSection)>,
     /// Вспомогательная плоскость, открытая в контекстном меню по ПКМ в 3D-виде.
     datum_menu: Option<u64>,
+    /// Диалог выбора режима импорта SolidWorks («единый 3D-объект» или «дерево создания»).
+    sld_import_prompt: Option<SldImportPrompt>,
     /// Журнал действий пользователя и их результатов (см. `journal.rs`).
     journal: journal::Journal,
+}
+
+/// Ожидающий подтверждения импорт `.sldprt`/`.sldasm`.
+pub(super) struct SldImportPrompt {
+    pub(super) path: PathBuf,
+    /// `true` — добавить в текущую деталь («Добавить объект из файла…»),
+    /// `false` — открыть как новую деталь.
+    pub(super) into_current: bool,
+}
+
+fn is_solidworks_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "sldprt" | "sldasm"))
+}
+
+/// Добавляет элементы из импортированного дерева `src` в `dst`, переназначая ID эскизов.
+fn append_part_features(dst: &mut Part, src: Part) -> Option<u64> {
+    let mut id_map = std::collections::HashMap::<u64, u64>::new();
+    let mut last_id = None;
+    for feat in src.features {
+        let mut kind = feat.kind;
+        match &mut kind {
+            FeatureKind::Boss { sketch, .. }
+            | FeatureKind::Cut { sketch, .. }
+            | FeatureKind::Revolve { sketch, .. } => {
+                if let Some(&mapped) = id_map.get(sketch) {
+                    *sketch = mapped;
+                }
+            }
+            _ => {}
+        }
+        let new_id = dst.add(&feat.name, kind);
+        if let Some(f) = dst.feature_mut(new_id) {
+            f.name = feat.name;
+        }
+        id_map.insert(feat.id, new_id);
+        last_id = Some(new_id);
+    }
+    last_id
 }
 
 /// Размеры показываются и вводятся в миллиметрах с точностью до 0,1.
@@ -669,6 +711,7 @@ impl App {
             mesh_rev: 0,
             section_cache: None,
             datum_menu: None,
+            sld_import_prompt: None,
             journal: journal::Journal::new(),
         };
         app.reset_history();
@@ -1440,21 +1483,30 @@ impl App {
     }
 
     fn import_part_object(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Деталь MySolid3D", &["ms3d"]).pick_file() else {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("Детали и сборки (MySolid3D, SolidWorks)", &["ms3d", "sldprt", "sldasm"])
+            .add_filter("Деталь MySolid3D", &["ms3d"])
+            .add_filter("SolidWorks (.sldprt, .sldasm)", &["sldprt", "sldasm"])
+            .pick_file()
+        else {
             return;
         };
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Объект")
+            .to_string();
+        if is_solidworks_file(&path) {
+            self.request_solidworks_import(path, true);
+            return;
+        }
         let result = std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|json| serde_json::from_str::<Part>(&json).map_err(|e| e.to_string()));
         match result {
             Ok(mut part) => {
                 part.thumbnail_png = None;
-                let name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Объект")
-                    .to_string();
                 let id = self.part.add(
                     &name,
                     FeatureKind::ImportBody {
@@ -1598,12 +1650,153 @@ impl App {
     }
 
     fn open(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Деталь MySolid3D", &["ms3d"]).pick_file() {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Все детали (MySolid3D, SolidWorks)", &["ms3d", "sldprt", "sldasm"])
+            .add_filter("Деталь MySolid3D", &["ms3d"])
+            .add_filter("SolidWorks (.sldprt, .sldasm)", &["sldprt", "sldasm"])
+            .pick_file()
+        {
             self.load(&path);
         }
     }
 
+    pub(super) fn import_solidworks_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("SolidWorks (.sldprt, .sldasm)", &["sldprt", "sldasm"])
+            .pick_file()
+        {
+            self.load(&path);
+        }
+    }
+
+    pub(super) fn request_solidworks_import(&mut self, path: PathBuf, into_current: bool) {
+        self.sld_import_prompt = Some(SldImportPrompt { path, into_current });
+    }
+
+    pub(super) fn execute_solidworks_import(&mut self, path: &Path, as_tree: bool, into_current: bool) {
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(if into_current { "Объект" } else { "Деталь SolidWorks" })
+            .to_string();
+
+        if as_tree {
+            match crate::sldprt::import_solidworks_tree(path) {
+                Ok(tree) => {
+                    let s = tree.summary;
+                    let note = tree
+                        .notes
+                        .first()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
+                    if into_current {
+                        let last_id = append_part_features(&mut self.part, tree.part);
+                        if let Some(id) = last_id {
+                            self.selection = Selection::Feature(id);
+                        }
+                        self.need_fit = true;
+                        self.dirty = true;
+                        self.status = format!(
+                            "Добавлено дерево SolidWorks «{name}»: эскизов — {}, вытягиваний — {}, скруглений — {}, фасок — {}{note}",
+                            s.sketches, s.extrudes, s.fillets, s.chamfers
+                        );
+                    } else {
+                        self.new_part();
+                        self.part = tree.part;
+                        self.reset_history();
+                        self.file = None;
+                        self.title = format!("{name} — дерево SolidWorks");
+                        self.need_fit = true;
+                        self.fit_while_building = true;
+                        self.remember_file(path, true);
+                        self.status = format!(
+                            "Импортировано дерево SolidWorks: {} (эскизов — {}, вытягиваний — {}, скруглений — {}, фасок — {}){note}",
+                            path.display(),
+                            s.sketches,
+                            s.extrudes,
+                            s.fillets,
+                            s.chamfers
+                        );
+                        self.journal_after_rebuild(
+                            &format!("Импорт дерева SolidWorks {}", path.display()),
+                            None,
+                        );
+                    }
+                }
+                Err(e) => {
+                    if !into_current {
+                        self.remember_file(path, false);
+                    }
+                    self.status = format!("Не удалось импортировать дерево {}: {e}", path.display());
+                }
+            }
+            return;
+        }
+
+        match crate::sldprt::import_solidworks(path) {
+            Ok(imp) => {
+                let n_faces = imp.faces.len();
+                let n_tris = imp.mesh.triangles.len();
+                if into_current {
+                    let id = self.part.add(
+                        &name,
+                        FeatureKind::ImportSolidWorks {
+                            faces: imp.faces,
+                            separate: true,
+                            offset: [0.0; 3],
+                            rotate_deg: [0.0; 3],
+                        },
+                    );
+                    self.selection = Selection::Feature(id);
+                    self.need_fit = true;
+                    self.dirty = true;
+                    self.status = format!(
+                        "Добавлен объект SolidWorks: {name} ({n_faces} граней, {n_tris} треуг.)"
+                    );
+                } else {
+                    let mut part = Part::default();
+                    part.add(
+                        &name,
+                        FeatureKind::ImportSolidWorks {
+                            faces: imp.faces,
+                            separate: false,
+                            offset: [0.0; 3],
+                            rotate_deg: [0.0; 3],
+                        },
+                    );
+                    self.new_part();
+                    self.part = part;
+                    self.reset_history();
+                    self.file = None;
+                    self.title = format!("{name} — импорт SolidWorks");
+                    self.need_fit = true;
+                    self.fit_while_building = true;
+                    self.remember_file(path, true);
+                    self.status = format!(
+                        "Импортирован 3D-объект SolidWorks: {} ({n_faces} граней, {n_tris} треуг.)",
+                        path.display()
+                    );
+                    self.journal_after_rebuild(
+                        &format!("Импорт SolidWorks {}", path.display()),
+                        None,
+                    );
+                }
+            }
+            Err(e) => {
+                if !into_current {
+                    self.remember_file(path, false);
+                }
+                self.status = format!("Не удалось импортировать {}: {e}", path.display());
+            }
+        }
+    }
+
     fn load(&mut self, path: &Path) {
+        if is_solidworks_file(path) {
+            self.request_solidworks_import(path.to_path_buf(), false);
+            return;
+        }
         let result = std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
             .and_then(|json| serde_json::from_str::<Part>(&json).map_err(|e| e.to_string()));
@@ -1689,7 +1882,11 @@ impl eframe::App for App {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.ask_exit = true;
         }
-        let title = format!("MySolid3D — {name}{}", if modified { " *" } else { "" });
+        let title = format!(
+            "MySolid3D v{} — {name}{}",
+            crate::APP_VERSION,
+            if modified { " *" } else { "" }
+        );
         if title != self.title {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -1738,6 +1935,7 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.viewport(ui));
         self.sketch_op_window(ui.ctx());
+        self.sld_import_window(ui.ctx());
         self.exit_question(ui.ctx());
         self.journal_window(ui.ctx());
         self.track_history(ui.ctx());

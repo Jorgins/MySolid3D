@@ -338,6 +338,18 @@ fn feature_json(f: &crate::model::Feature) -> Value {
         } => json!({
             "type": "import_body", "offset": offset, "rotate_deg": rotate_deg
         }),
+        FeatureKind::ImportSolidWorks {
+            faces,
+            separate,
+            offset,
+            rotate_deg,
+        } => json!({
+            "type": "import_solidworks",
+            "faces": faces.len(),
+            "separate": separate,
+            "offset": offset,
+            "rotate_deg": rotate_deg
+        }),
     };
     out["id"] = json!(f.id);
     out["name"] = json!(f.name);
@@ -1068,6 +1080,7 @@ impl App {
                     | FeatureKind::Plane(_)
                     | FeatureKind::Boolean { .. }
                     | FeatureKind::ImportBody { .. }
+                    | FeatureKind::ImportSolidWorks { .. }
                     | FeatureKind::Helix { .. }
                     | FeatureKind::Sweep { .. } => {}
                 }

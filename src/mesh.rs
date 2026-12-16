@@ -200,6 +200,157 @@ impl RenderMesh {
         out
     }
 
+    /// Возвращает матрицу поворота и вектор смещения для импортированных граней SolidWorks.
+    fn sld_transform(offset: [f64; 3], rotate_deg: [f64; 3]) -> (glam::DMat3, DVec3) {
+        let rot = glam::DMat3::from_rotation_z(rotate_deg[2].to_radians())
+            * glam::DMat3::from_rotation_y(rotate_deg[1].to_radians())
+            * glam::DMat3::from_rotation_x(rotate_deg[0].to_radians());
+        (rot, DVec3::from_array(offset))
+    }
+
+    /// Сшивает вершины граней SolidWorks (с допуском 0,001 мм) для построения B-Rep формы.
+    pub fn sld_welded_mesh(
+        faces: &[crate::sldprt::FacePatch],
+        offset: [f64; 3],
+        rotate_deg: [f64; 3],
+    ) -> (Vec<DVec3>, Vec<[usize; 3]>) {
+        let (rot, off) = Self::sld_transform(offset, rotate_deg);
+        let mut ids = std::collections::HashMap::<[i64; 3], usize>::new();
+        let mut verts = Vec::new();
+        let mut tris = Vec::new();
+        for patch in faces {
+            let remap: Vec<usize> = patch
+                .vertices
+                .iter()
+                .map(|p| {
+                    let v = rot * DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64) + off;
+                    let k = [(v.x * 1e3).round() as i64, (v.y * 1e3).round() as i64, (v.z * 1e3).round() as i64];
+                    *ids.entry(k).or_insert_with(|| {
+                        let idx = verts.len();
+                        verts.push(v);
+                        idx
+                    })
+                })
+                .collect();
+            for &[a, b, c] in &patch.triangles {
+                let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                if ia < remap.len() && ib < remap.len() && ic < remap.len() {
+                    let (ra, rb, rc) = (remap[ia], remap[ib], remap[ic]);
+                    if ra != rb && rb != rc && ra != rc {
+                        tris.push([ra, rb, rc]);
+                    }
+                }
+            }
+        }
+        (verts, tris)
+    }
+
+    /// Строит гладкую сетку показа напрямую из B-Rep граней SolidWorks (с сохранением плоских граней и границ).
+    pub fn from_sld_faces(
+        faces: &[crate::sldprt::FacePatch],
+        offset: [f64; 3],
+        rotate_deg: [f64; 3],
+    ) -> RenderMesh {
+        let mut out = RenderMesh::default();
+        let (rot, off) = Self::sld_transform(offset, rotate_deg);
+        let qkey = |p: DVec3| -> [i64; 3] {
+            [(p.x * 1e3).round() as i64, (p.y * 1e3).round() as i64, (p.z * 1e3).round() as i64]
+        };
+
+        let mut min = DVec3::splat(f64::INFINITY);
+        let mut max = DVec3::splat(f64::NEG_INFINITY);
+        let mut seen_edges = std::collections::HashSet::<([i64; 3], [i64; 3])>::new();
+
+        for patch in faces {
+            if patch.vertices.is_empty() || patch.triangles.is_empty() {
+                continue;
+            }
+            let face_id = out.faces.len();
+            let base = (out.vertices.len() / 7) as u32;
+            let pts_w: Vec<DVec3> = patch
+                .vertices
+                .iter()
+                .map(|p| rot * DVec3::new(p[0] as f64, p[1] as f64, p[2] as f64) + off)
+                .collect();
+            let norms_w: Vec<DVec3> = patch
+                .normals
+                .iter()
+                .map(|n| (rot * DVec3::new(n[0] as f64, n[1] as f64, n[2] as f64)).normalize_or_zero())
+                .collect();
+
+            let mut valid_tris = Vec::with_capacity(patch.triangles.len());
+            let mut centroid_sum = DVec3::ZERO;
+            let mut area_sum = 0.0;
+            let mut edge_counts = std::collections::HashMap::<([i64; 3], [i64; 3]), (usize, DVec3, DVec3)>::new();
+
+            for &[a, b, c] in &patch.triangles {
+                let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+                if ia >= pts_w.len() || ib >= pts_w.len() || ic >= pts_w.len() || ia == ib || ib == ic || ia == ic {
+                    continue;
+                }
+                let (pa, pb, pc) = (pts_w[ia], pts_w[ib], pts_w[ic]);
+                let area = (pb - pa).cross(pc - pa).length();
+                if area < 1e-12 {
+                    continue;
+                }
+                centroid_sum += ((pa + pb + pc) / 3.0) * area;
+                area_sum += area;
+                valid_tris.push([ia as u32, ib as u32, ic as u32]);
+                for (p0, p1) in [(pa, pb), (pb, pc), (pc, pa)] {
+                    let (k0, k1) = (qkey(p0), qkey(p1));
+                    if k0 == k1 {
+                        continue;
+                    }
+                    let (ek, e_pts) = if k0 <= k1 { ((k0, k1), (p0, p1)) } else { ((k1, k0), (p1, p0)) };
+                    edge_counts
+                        .entry(ek)
+                        .and_modify(|e| e.0 += 1)
+                        .or_insert((1, e_pts.0, e_pts.1));
+                }
+            }
+            if valid_tris.is_empty() {
+                continue;
+            }
+
+            let first_n = norms_w.first().copied().unwrap_or(DVec3::Z);
+            let planar = !norms_w.is_empty() && norms_w.iter().all(|n| n.dot(first_n) > 1.0 - 1e-4);
+            let origin = if area_sum > 1e-12 { centroid_sum / area_sum } else { pts_w[0] };
+
+            let mut face_edges = Vec::new();
+            for (ek, (count, p0, p1)) in edge_counts {
+                if count == 1 {
+                    let mid = (p0 + p1) * 0.5;
+                    face_edges.push(mid);
+                    if seen_edges.insert(ek) {
+                        out.edges.push(EdgeInfo { points: vec![p0, p1], mid });
+                        for q in [p0, p1] {
+                            out.edge_lines.extend([q.x as f32, q.y as f32, q.z as f32]);
+                        }
+                    }
+                }
+            }
+            out.faces.push(FaceInfo { planar, origin, normal: first_n, edges: face_edges });
+
+            for (idx, &p) in pts_w.iter().enumerate() {
+                let n = norms_w.get(idx).copied().unwrap_or(first_n);
+                min = min.min(p);
+                max = max.max(p);
+                out.vertices.extend([p.x as f32, p.y as f32, p.z as f32]);
+                out.vertices.extend([n.x as f32, n.y as f32, n.z as f32]);
+                out.vertices.push(face_id as f32);
+            }
+            for [a, b, c] in valid_tris {
+                out.indices.extend([base + a, base + b, base + c]);
+            }
+        }
+
+        if min.x.is_finite() {
+            out.bounds = Some((min, max));
+        }
+        out.build_bvh();
+        out
+    }
+
     fn build_bvh(&mut self) {
         let tri_count = self.indices.len() / 3;
         if tri_count == 0 {

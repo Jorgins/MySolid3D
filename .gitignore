@@ -5,3 +5,4 @@ __pycache__/
 
 sldprt_research/in/
 sldprt_research/out*/
+.build_number

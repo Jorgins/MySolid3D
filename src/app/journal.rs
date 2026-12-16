@@ -351,6 +351,13 @@ fn summary(part: &Part, f: &Feature) -> String {
             fmt_mm(offset[1]),
             fmt_mm(offset[2])
         ),
+        FeatureKind::ImportSolidWorks { faces, offset, .. } => format!(
+            "импорт из SolidWorks ({} граней, смещение ({}, {}, {}) мм)",
+            faces.len(),
+            fmt_mm(offset[0]),
+            fmt_mm(offset[1]),
+            fmt_mm(offset[2])
+        ),
     }
 }
 

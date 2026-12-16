@@ -19,9 +19,12 @@ mod win_assoc;
 
 use eframe::egui;
 
+/// Полная версия программы с автоувеличивающимся номером сборки (`major.minor.patch.build`).
+pub const APP_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), ".", env!("MYSOLID3D_BUILD"));
+
 fn main() -> eframe::Result {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("MySolid3D")
+        .with_title(format!("MySolid3D v{APP_VERSION}"))
         .with_inner_size([1280.0, 800.0])
         .with_min_inner_size([800.0, 500.0]);
     // Иконка окна и панели задач.
@@ -36,4 +39,20 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("MySolid3D", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)?))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::APP_VERSION;
+
+    #[test]
+    fn app_version_has_build_number() {
+        let pkg = env!("CARGO_PKG_VERSION");
+        let suffix = APP_VERSION
+            .strip_prefix(pkg)
+            .and_then(|s| s.strip_prefix('.'))
+            .expect("версия должна иметь вид <major.minor.patch>.<build>");
+        let build: u64 = suffix.parse().expect("номер сборки должен быть целым числом");
+        assert!(build >= 1);
+    }
 }
