@@ -69,6 +69,16 @@ mod inner {
         pub fn IsDone(self: &BRepFilletAPI_MakeChamfer) -> bool;
 
         /// Null при ошибке построения (исключения OCCT перехватываются на стороне C++).
+        pub fn BRepFilletAPI_MakeFillet_add_edge_checked(
+            maker: Pin<&mut BRepFilletAPI_MakeFillet>,
+            radius: f64,
+            edge: &TopoDS_Edge,
+        ) -> bool;
+        pub fn BRepFilletAPI_MakeChamfer_add_edge_checked(
+            maker: Pin<&mut BRepFilletAPI_MakeChamfer>,
+            distance: f64,
+            edge: &TopoDS_Edge,
+        ) -> bool;
         pub fn BRepFilletAPI_MakeFillet_build_checked(
             maker: Pin<&mut BRepFilletAPI_MakeFillet>,
         ) -> UniquePtr<TopoDS_Shape>;

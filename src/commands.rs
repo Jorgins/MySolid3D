@@ -27,6 +27,15 @@ pub enum ApiCommand {
     Open {
         path: String,
     },
+    ImportSldprt {
+        path: String,
+        as_tree: Option<bool>,
+        into_current: Option<bool>,
+    },
+    Rollback {
+        feature_id: Option<u64>,
+        step: Option<usize>,
+    },
     Save {
         path: Option<String>,
     },
@@ -163,6 +172,7 @@ pub enum ApiCommand {
         radius: Option<f64>,
         distance: Option<f64>,
         regions: Option<Vec<usize>>,
+        suppressed: Option<bool>,
     },
     DeleteFeature {
         id: u64,
@@ -204,9 +214,11 @@ mod tests {
             {"cmd":"color","color":"#ff8800","faces":[0]},
             {"cmd":"color","color":null},
             {"cmd":"material","material":"metal"},
+            {"cmd":"import_sldprt","path":"a.sldprt","as_tree":true},
+            {"cmd":"rollback","step":3},
             {"cmd":"view","name":"iso"}
         ]"##;
         let parsed: Vec<ApiCommand> = serde_json::from_str(batch).unwrap();
-        assert_eq!(parsed.len(), 13);
+        assert_eq!(parsed.len(), 15);
     }
 }

@@ -218,14 +218,47 @@ fn mm(v: &mut f64) -> egui::DragValue<'_> {
 const RECENT_COUNT: usize = 5;
 
 /// Файл со списком последних открывавшихся деталей (по одному пути в строке).
-fn recent_list_path() -> Option<PathBuf> {
+fn config_dir() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA").or_else(|| std::env::var_os("HOME"))?;
-    Some(PathBuf::from(base).join("MySolid3D").join("recent.txt"))
+    Some(PathBuf::from(base).join("MySolid3D"))
+}
+
+fn recent_list_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("recent.txt"))
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("prefs.json"))
 }
 
 fn load_recent() -> Vec<PathBuf> {
     let text = recent_list_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
     text.lines().filter(|l| !l.trim().is_empty()).map(PathBuf::from).take(RECENT_COUNT).collect()
+}
+
+/// Загрузить предпочтения (какие серверы включены).
+fn load_prefs() -> (bool, bool) {
+    // (api_enabled, mcp_enabled)
+    if let Some(text) = prefs_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+            let api = val.get("api_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mcp = val.get("mcp_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+            return (api, mcp);
+        }
+    }
+    (false, false)
+}
+
+/// Сохранить предпочтения в конфиг.
+fn save_prefs(api_enabled: bool, mcp_enabled: bool) {
+    if let Some(path) = prefs_path() {
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(&PathBuf::from(".")));
+        let prefs = serde_json::json!({
+            "api_enabled": api_enabled,
+            "mcp_enabled": mcp_enabled,
+        });
+        let _ = std::fs::write(&path, prefs.to_string());
+    }
 }
 
 /// Состояние создания вспомогательной плоскости (по 3 точкам или по точке и линии).
@@ -421,16 +454,24 @@ pub struct App {
     section_cache: Option<(u64, Plane, crate::mesh::PlaneSection)>,
     /// Вспомогательная плоскость, открытая в контекстном меню по ПКМ в 3D-виде.
     datum_menu: Option<u64>,
-    /// Диалог выбора режима импорта SolidWorks («единый 3D-объект» или «дерево создания»).
-    sld_import_prompt: Option<SldImportPrompt>,
+    /// Диалог выбора режима импорта `.ms3d` / `.sldprt` («одним объектом» или «встроить деревом создания»).
+    import_prompt: Option<ImportPrompt>,
+    /// Откат дерева построения: если задано, модель строится только до этого ID (включительно; `0` — пустая).
+    pub(super) rollback_after: Option<u64>,
     /// Журнал действий пользователя и их результатов (см. `journal.rs`).
     journal: journal::Journal,
+    /// MCP сервер для Claude Desktop / Claude Code (процесс Python).
+    mcp_child: Option<std::process::Child>,
+    /// Запомненное состояние API для сохранения в конфиг.
+    api_enabled_pref: bool,
+    /// Запомненное состояние MCP для сохранения в конфиг.
+    mcp_enabled_pref: bool,
 }
 
-/// Ожидающий подтверждения импорт `.sldprt`/`.sldasm`.
-pub(super) struct SldImportPrompt {
+/// Ожидающий подтверждения импорт `.ms3d`/`.sldprt`/`.sldasm`.
+pub(super) struct ImportPrompt {
     pub(super) path: PathBuf,
-    /// `true` — добавить в текущую деталь («Добавить объект из файла…»),
+    /// `true` — добавить/встроить в текущую деталь («Добавить объект из файла…»),
     /// `false` — открыть как новую деталь.
     pub(super) into_current: bool,
 }
@@ -439,32 +480,6 @@ fn is_solidworks_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "sldprt" | "sldasm"))
-}
-
-/// Добавляет элементы из импортированного дерева `src` в `dst`, переназначая ID эскизов.
-fn append_part_features(dst: &mut Part, src: Part) -> Option<u64> {
-    let mut id_map = std::collections::HashMap::<u64, u64>::new();
-    let mut last_id = None;
-    for feat in src.features {
-        let mut kind = feat.kind;
-        match &mut kind {
-            FeatureKind::Boss { sketch, .. }
-            | FeatureKind::Cut { sketch, .. }
-            | FeatureKind::Revolve { sketch, .. } => {
-                if let Some(&mapped) = id_map.get(sketch) {
-                    *sketch = mapped;
-                }
-            }
-            _ => {}
-        }
-        let new_id = dst.add(&feat.name, kind);
-        if let Some(f) = dst.feature_mut(new_id) {
-            f.name = feat.name;
-        }
-        id_map.insert(feat.id, new_id);
-        last_id = Some(new_id);
-    }
-    last_id
 }
 
 /// Размеры показываются и вводятся в миллиметрах с точностью до 0,1.
@@ -648,6 +663,10 @@ impl App {
         let renderer = Renderer::new(gl)?;
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         let cad = CadWorker::start(cc.egui_ctx.clone());
+
+        // Загрузить предпочтения из конфига
+        let (api_enabled_pref, mcp_enabled_pref) = load_prefs();
+
         let mut app = Self {
             icons: Icons::load(&cc.egui_ctx)?,
             part: Part::default(),
@@ -711,14 +730,19 @@ impl App {
             mesh_rev: 0,
             section_cache: None,
             datum_menu: None,
-            sld_import_prompt: None,
+            import_prompt: None,
+            rollback_after: None,
             journal: journal::Journal::new(),
+            mcp_child: None,
+            api_enabled_pref,
+            mcp_enabled_pref,
         };
         app.reset_history();
         let _ = crate::win_assoc::ensure_registered(false);
         // Файл детали можно передать аргументом командной строки (в т.ч. «Открыть с помощью»).
         // Ключ `--api` (или `--api=порт`) включает сервер для нейросетей.
-        let mut api_on = false;
+        let mut api_on = api_enabled_pref;  // По умолчанию включить если было включено раньше
+        let mut mcp_on = mcp_enabled_pref;
         let mut file = None;
         for arg in std::env::args_os().skip(1) {
             match arg.to_string_lossy().strip_prefix("--api") {
@@ -728,7 +752,12 @@ impl App {
                         app.api_port = port;
                     }
                 }
-                None => file = file.or(Some(arg)),
+                None => match arg.to_string_lossy().strip_prefix("--mcp") {
+                    Some(_rest) => {
+                        mcp_on = true;
+                    }
+                    None => file = file.or(Some(arg)),
+                },
             }
         }
         if let Some(path) = file {
@@ -738,12 +767,30 @@ impl App {
             let ctx = cc.egui_ctx.clone();
             app.api_set_enabled(&ctx, true);
         }
+        if mcp_on {
+            let ctx = cc.egui_ctx.clone();
+            app.mcp_set_enabled(&ctx, true);
+        }
         Ok(app)
+    }
+
+    /// ID элемента, перед которым останавливается пересчёт (редактируемый эскиз или откат дерева).
+    pub(super) fn rollback_stop_id(&self) -> Option<u64> {
+        let after = self.rollback_after?;
+        if after == 0 {
+            return self.part.features.first().map(|f| f.id);
+        }
+        let idx = self.part.features.iter().position(|f| f.id == after)?;
+        self.part.features.get(idx + 1).map(|f| f.id)
     }
 
     /// Ставит пересчёт модели в очередь фонового CAD-потока без блокировки интерфейса.
     fn request_rebuild(&mut self) {
-        let stop = self.sketch.as_ref().map(|e| e.id);
+        let stop = self
+            .sketch
+            .as_ref()
+            .map(|e| e.id)
+            .or_else(|| self.rollback_stop_id());
         if !self.building {
             self.build_clean = self.history_clean();
         }
@@ -839,7 +886,11 @@ impl App {
 
     /// Синхронное перестроение (используется HTTP API перед формированием ответа).
     fn cad_sync_now(&mut self) {
-        let stop = self.sketch.as_ref().map(|e| e.id);
+        let stop = self
+            .sketch
+            .as_ref()
+            .map(|e| e.id)
+            .or_else(|| self.rollback_stop_id());
         self.cad_gen = self.cad_gen.wrapping_add(1);
         if let Some(u) = self.cad.rebuild_sync(self.cad_gen, self.part.clone(), stop) {
             self.apply_cad_update(u);
@@ -1085,7 +1136,27 @@ impl App {
         self.finish_sketch_feature(id, sketch);
     }
 
-    fn add_revolve(&mut self) {
+    fn add_thin_extrude(&mut self, cut: bool) {
+        let Some(sketch) = self.pick_sketch_for_feature() else { return };
+        let title = if cut { "Вырез-Тонкостенный" } else { "Бобышка-Тонкостенная" };
+        let id = self.part.add(
+            title,
+            FeatureKind::ThinBoss {
+                sketch,
+                depth: self.last_depth,
+                wall: 1.5,
+                flip: false,
+                both: false,
+                depth2: self.last_depth,
+                cut,
+                separate: false,
+                start: crate::model::ExtrudeStart::SketchPlane,
+            },
+        );
+        self.finish_sketch_feature(id, sketch);
+    }
+
+    fn add_revolve(&mut self, cut: bool) {
         if self.sketch.is_some() {
             self.exit_sketch();
         }
@@ -1167,8 +1238,8 @@ impl App {
             }
         };
         let id = self.part.add(
-            "Бобышка-Вращать",
-            FeatureKind::Revolve { sketch, angle: 360.0, axis, flip: false, separate: false },
+            if cut { "Вырез-Вращать" } else { "Бобышка-Вращать" },
+            FeatureKind::Revolve { sketch, angle: 360.0, axis, flip: false, cut, separate: false },
         );
         self.finish_sketch_feature(id, sketch);
     }
@@ -1320,7 +1391,7 @@ impl App {
         self.finish_sketch_feature(id, sketch_id);
     }
 
-    fn add_sweep(&mut self) {
+    fn add_sweep(&mut self, cut: bool) {
         if self.sketch.is_some() {
             self.exit_sketch();
         }
@@ -1417,17 +1488,115 @@ impl App {
         };
 
         let id = self.part.add(
-            "По траектории",
+            if cut { "Вырез по траектории" } else { "По траектории" },
             FeatureKind::Sweep {
                 sketch: sketch_id,
                 path_sketch,
                 path_shape,
                 frenet: false,
-                cut: false,
+                cut,
                 separate: false,
             },
         );
         self.finish_sketch_feature(id, sketch_id);
+    }
+
+    fn pick_pattern_source(&self) -> Option<u64> {
+        let sel_id = match self.selection {
+            Selection::Feature(id) => Some(id),
+            _ => None,
+        };
+        let is_op = |id: u64| {
+            self.part.feature(id).is_some_and(|f| {
+                matches!(
+                    f.kind,
+                    FeatureKind::Boss { .. }
+                        | FeatureKind::ThinBoss { .. }
+                        | FeatureKind::Cut { .. }
+                        | FeatureKind::Revolve { .. }
+                        | FeatureKind::Helix { .. }
+                        | FeatureKind::Sweep { .. }
+                        | FeatureKind::Boolean { .. }
+                        | FeatureKind::ImportBody { .. }
+                        | FeatureKind::ImportSolidWorks { .. }
+                )
+            })
+        };
+        sel_id
+            .filter(|&id| is_op(id))
+            .or_else(|| self.checked.iter().copied().find(|&id| is_op(id)))
+    }
+
+    fn add_linear_pattern(&mut self) {
+        if self.sketch.is_some() {
+            self.exit_sketch();
+        }
+        let source = self.pick_pattern_source();
+        let id = self.part.add(
+            "Линейный массив",
+            FeatureKind::LinearPattern {
+                source,
+                dir1: DVec3::X,
+                count1: 3,
+                spacing1: 10.0,
+                dir2: DVec3::Y,
+                count2: 1,
+                spacing2: 10.0,
+            },
+        );
+        self.finish_3d_feature(id);
+    }
+
+    fn add_circular_pattern(&mut self) {
+        if self.sketch.is_some() {
+            self.exit_sketch();
+        }
+        let source = self.pick_pattern_source();
+        let id = self.part.add(
+            "Круговой массив",
+            FeatureKind::CircularPattern {
+                source,
+                axis_origin: DVec3::ZERO,
+                axis_dir: DVec3::Z,
+                count: 4,
+                angle: 360.0,
+                equal_spacing: true,
+            },
+        );
+        self.finish_3d_feature(id);
+    }
+
+    fn add_mirror(&mut self) {
+        if self.sketch.is_some() {
+            self.exit_sketch();
+        }
+        let source = self.pick_pattern_source();
+        let plane_id = self
+            .checked
+            .iter()
+            .copied()
+            .chain(match self.selection {
+                Selection::Feature(id) => Some(id),
+                _ => None,
+            })
+            .find(|&id| matches!(self.part.feature(id).map(|f| &f.kind), Some(FeatureKind::Plane(_))));
+        let id = self.part.add(
+            "Зеркальное отражение",
+            FeatureKind::Mirror {
+                source,
+                plane_id,
+                plane_origin: DVec3::ZERO,
+                plane_normal: DVec3::X,
+                merge: true,
+            },
+        );
+        self.finish_3d_feature(id);
+    }
+
+    fn finish_3d_feature(&mut self, id: u64) {
+        self.selection = Selection::Feature(id);
+        self.status.clear();
+        self.dirty = true;
     }
 
     fn add_boolean(&mut self, op: BooleanOp) {
@@ -1491,39 +1660,7 @@ impl App {
         else {
             return;
         };
-        let name = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Объект")
-            .to_string();
-        if is_solidworks_file(&path) {
-            self.request_solidworks_import(path, true);
-            return;
-        }
-        let result = std::fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|json| serde_json::from_str::<Part>(&json).map_err(|e| e.to_string()));
-        match result {
-            Ok(mut part) => {
-                part.thumbnail_png = None;
-                let id = self.part.add(
-                    &name,
-                    FeatureKind::ImportBody {
-                        part: Box::new(part),
-                        offset: [0.0; 3],
-                        rotate_deg: [0.0; 3],
-                    },
-                );
-                self.selection = Selection::Feature(id);
-                self.need_fit = true;
-                self.dirty = true;
-                self.status = format!("Добавлен объект: {name} (можно сместить в свойствах или объединить булевой операцией)");
-            }
-            Err(e) => {
-                self.status = format!("Не удалось импортировать {}: {e}", path.display());
-            }
-        }
+        self.request_import(path, true);
     }
 
     /// Скругление или фаска на выбранных рёбрах; для выбранных граней — на всех их рёбрах.
@@ -1567,6 +1704,7 @@ impl App {
         self.plane_create = None;
         self.pick_extrude_vertex = None;
         self.sketch_pre_regions = None;
+        self.rollback_after = None;
         self.checked.clear();
         self.rename = None;
         self.cam = Camera::default();
@@ -1669,17 +1807,71 @@ impl App {
         }
     }
 
-    pub(super) fn request_solidworks_import(&mut self, path: PathBuf, into_current: bool) {
-        self.sld_import_prompt = Some(SldImportPrompt { path, into_current });
+    pub(super) fn request_import(&mut self, path: PathBuf, into_current: bool) {
+        self.import_prompt = Some(ImportPrompt { path, into_current });
     }
 
-    pub(super) fn execute_solidworks_import(&mut self, path: &Path, as_tree: bool, into_current: bool) {
+    pub(super) fn execute_import(&mut self, path: &Path, as_tree: bool, into_current: bool) {
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(if into_current { "Объект" } else { "Деталь SolidWorks" })
+            .unwrap_or(if into_current { "Объект" } else { "Деталь" })
             .to_string();
+
+        if !is_solidworks_file(path) {
+            let result = std::fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|json| serde_json::from_str::<Part>(&json).map_err(|e| e.to_string()));
+            match result {
+                Ok(mut part) => {
+                    part.thumbnail_png = None;
+                    if as_tree {
+                        if into_current {
+                            let count = part.features.len();
+                            if let Some(id) = self.part.append_part_tree(part, Some(&name)) {
+                                self.selection = Selection::Feature(id);
+                            }
+                            self.need_fit = true;
+                            self.dirty = true;
+                            self.status = format!(
+                                "Встроено дерево «{name}» в папку (элементов: {count})"
+                            );
+                        } else {
+                            self.new_part();
+                            self.part = part;
+                            self.reset_history();
+                            self.file = Some(
+                                std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()),
+                            );
+                            self.need_fit = true;
+                            self.fit_while_building = true;
+                            self.remember_file(path, true);
+                            self.status = format!("Открыто: {}", path.display());
+                        }
+                    } else {
+                        let id = self.part.add(
+                            &name,
+                            FeatureKind::ImportBody {
+                                part: Box::new(part),
+                                offset: [0.0; 3],
+                                rotate_deg: [0.0; 3],
+                            },
+                        );
+                        self.selection = Selection::Feature(id);
+                        self.need_fit = true;
+                        self.dirty = true;
+                        self.status = format!(
+                            "Добавлен объект: {name} (можно сместить в свойствах или объединить булевой операцией)"
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.status = format!("Не удалось импортировать {}: {e}", path.display());
+                }
+            }
+            return;
+        }
 
         if as_tree {
             match crate::sldprt::import_solidworks_tree(path) {
@@ -1691,14 +1883,13 @@ impl App {
                         .map(|n| format!(" ({n})"))
                         .unwrap_or_default();
                     if into_current {
-                        let last_id = append_part_features(&mut self.part, tree.part);
-                        if let Some(id) = last_id {
+                        if let Some(id) = self.part.append_part_tree(tree.part, Some(&name)) {
                             self.selection = Selection::Feature(id);
                         }
                         self.need_fit = true;
                         self.dirty = true;
                         self.status = format!(
-                            "Добавлено дерево SolidWorks «{name}»: эскизов — {}, вытягиваний — {}, скруглений — {}, фасок — {}{note}",
+                            "Встроено дерево SolidWorks «{name}» в папку: эскизов — {}, вытягиваний — {}, скруглений — {}, фасок — {}{note}",
                             s.sketches, s.extrudes, s.fillets, s.chamfers
                         );
                     } else {
@@ -1794,7 +1985,7 @@ impl App {
 
     fn load(&mut self, path: &Path) {
         if is_solidworks_file(path) {
-            self.request_solidworks_import(path.to_path_buf(), false);
+            self.request_import(path.to_path_buf(), false);
             return;
         }
         let result = std::fs::read_to_string(path)
@@ -1935,7 +2126,7 @@ impl eframe::App for App {
         });
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| self.viewport(ui));
         self.sketch_op_window(ui.ctx());
-        self.sld_import_window(ui.ctx());
+        self.import_choice_window(ui.ctx());
         self.exit_question(ui.ctx());
         self.journal_window(ui.ctx());
         self.track_history(ui.ctx());

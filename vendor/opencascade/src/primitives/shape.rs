@@ -526,7 +526,13 @@ impl Shape {
     ) -> Option<Self> {
         let mut make_fillet = ffi::b_rep_fillet_api::BRepFilletAPI_MakeFillet_new(&self.inner);
         for edge in edges.into_iter() {
-            make_fillet.pin_mut().add_edge(radius, &edge.as_ref().inner);
+            if !ffi::b_rep_fillet_api::BRepFilletAPI_MakeFillet_add_edge_checked(
+                make_fillet.pin_mut(),
+                radius,
+                &edge.as_ref().inner,
+            ) {
+                return None;
+            }
         }
         let shape = ffi::b_rep_fillet_api::BRepFilletAPI_MakeFillet_build_checked(make_fillet.pin_mut());
         (!shape.is_null()).then(|| Self { inner: shape })
@@ -540,7 +546,13 @@ impl Shape {
     ) -> Option<Self> {
         let mut make_chamfer = ffi::b_rep_fillet_api::BRepFilletAPI_MakeChamfer_new(&self.inner);
         for edge in edges.into_iter() {
-            make_chamfer.pin_mut().add_edge(distance, &edge.as_ref().inner);
+            if !ffi::b_rep_fillet_api::BRepFilletAPI_MakeChamfer_add_edge_checked(
+                make_chamfer.pin_mut(),
+                distance,
+                &edge.as_ref().inner,
+            ) {
+                return None;
+            }
         }
         let shape = ffi::b_rep_fillet_api::BRepFilletAPI_MakeChamfer_build_checked(make_chamfer.pin_mut());
         (!shape.is_null()).then(|| Self { inner: shape })
@@ -963,6 +975,15 @@ impl Shape {
         self.with_transform(|trsf| {
             let axis_1 = make_axis_1(origin, dir);
             trsf.set_mirror_axis(&axis_1);
+        })
+    }
+
+    /// Create a mirrored copy of this shape across a plane `(origin, normal)`.
+    #[must_use]
+    pub fn mirrored_plane(&self, origin: DVec3, normal: DVec3) -> Self {
+        self.with_transform(|trsf| {
+            let plane = make_axis_2(origin, normal);
+            trsf.set_mirror_plane(&plane);
         })
     }
 

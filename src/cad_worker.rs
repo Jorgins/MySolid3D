@@ -69,6 +69,7 @@ fn collect_update(
                 sketch_planes.push((f.id, s.plane, s.support));
             }
             FeatureKind::Boss { .. }
+            | FeatureKind::ThinBoss { .. }
             | FeatureKind::Revolve { .. }
             | FeatureKind::Helix { .. }
             | FeatureKind::Sweep { .. }
@@ -76,6 +77,9 @@ fn collect_update(
             | FeatureKind::Boolean { .. }
             | FeatureKind::ImportBody { .. }
             | FeatureKind::ImportSolidWorks { .. }
+            | FeatureKind::LinearPattern { .. }
+            | FeatureKind::CircularPattern { .. }
+            | FeatureKind::Mirror { .. }
             | FeatureKind::Plane(_) => {}
         }
     }

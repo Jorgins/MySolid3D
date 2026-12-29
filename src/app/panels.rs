@@ -11,6 +11,58 @@ use crate::model::{
 use crate::render::RenderMode;
 use crate::sketch::{apply_sketch_op, OpKind, OpParams};
 use eframe::egui::{self, Align, Align2, Layout, Vec2};
+use glam::DVec3;
+
+fn tool_button_tinted(
+    ui: &mut egui::Ui,
+    icon: &egui::TextureHandle,
+    tint: egui::Color32,
+    tip: &str,
+    selected: bool,
+) -> bool {
+    let image = egui::Image::from_texture(icon)
+        .fit_to_exact_size(Vec2::splat(24.0))
+        .tint(tint);
+    ui.add(egui::Button::image(image).selected(selected))
+        .on_hover_text(tip)
+        .clicked()
+}
+
+fn dir_preset_row(ui: &mut egui::Ui, label: &str, v: &mut DVec3) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        for (txt, d) in [
+            ("+X", DVec3::X),
+            ("-X", -DVec3::X),
+            ("+Y", DVec3::Y),
+            ("-Y", -DVec3::Y),
+            ("+Z", DVec3::Z),
+            ("-Z", -DVec3::Z),
+        ] {
+            let active = v.length() > 1e-6 && v.normalize().dot(d) > 0.999;
+            if ui.selectable_label(active, txt).clicked() {
+                *v = d;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
+fn dvec3_edit_row(ui: &mut egui::Ui, label: &str, v: &mut DVec3, suffix: &str) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        for (ax, val) in [("X", &mut v.x), ("Y", &mut v.y), ("Z", &mut v.z)] {
+            ui.label(ax);
+            changed |= ui
+                .add(drag_value(val).speed(0.25).max_decimals(2).suffix(suffix))
+                .changed();
+        }
+    });
+    changed
+}
 
 fn extrude_start_ui(
     ui: &mut egui::Ui,
@@ -213,6 +265,15 @@ impl App {
                 let ctx = ui.ctx().clone();
                 self.api_set_enabled(&ctx, api_on);
             }
+            let mut mcp_on = self.mcp_child.is_some();
+            if ui
+                .checkbox(&mut mcp_on, "MCP для Claude Desktop / Claude Code")
+                .on_hover_text("Нейросеть через Claude Desktop/Code будет иметь инструменты create_box, create_cylinder, create_hole и т.д.\nТребует Python в PATH. Убедитесь, что API также включён.")
+                .changed()
+            {
+                let ctx = ui.ctx().clone();
+                self.mcp_set_enabled(&ctx, mcp_on);
+            }
             if ui
                 .button("Журнал действий…")
                 .on_hover_text("Запись ваших действий и их результатов: правки, ошибки, снимки окна, заметки")
@@ -285,6 +346,8 @@ impl App {
                 self.status.clear();
             }
         }
+        let cut_tint = egui::Color32::from_rgb(255, 165, 150);
+        let thin_tint = egui::Color32::from_rgb(175, 225, 255);
         if tool_button(
             ui,
             &self.icons.extrude_boss,
@@ -293,13 +356,22 @@ impl App {
         ) {
             self.add_extrude(false);
         }
+        if tool_button_tinted(
+            ui,
+            &self.icons.extrude_boss,
+            thin_tint,
+            "Тонкостенная бобышка: вытянуть контур стенкой заданной толщины",
+            false,
+        ) {
+            self.add_thin_extrude(false);
+        }
         if tool_button(
             ui,
             &self.icons.revolve_boss,
             "Бобышка-вращать: построить тело вращением замкнутого контура эскиза вокруг оси",
             false,
         ) {
-            self.add_revolve();
+            self.add_revolve(false);
         }
         if tool_button(
             ui,
@@ -315,15 +387,68 @@ impl App {
             "По траектории: протянуть замкнутый контур эскиза вдоль кривой/отрезков другого эскиза",
             false,
         ) {
-            self.add_sweep();
+            self.add_sweep(false);
         }
+        ui.separator();
         if tool_button(
             ui,
             &self.icons.extrude_cut,
-            "Вырез-вытянуть: вырезать эскизом из тела",
+            "Вырез-вытянуть: вырезать эскизом из тела (односторонний, сквозной или в обе стороны)",
             false,
         ) {
             self.add_extrude(true);
+        }
+        if tool_button_tinted(
+            ui,
+            &self.icons.extrude_cut,
+            thin_tint,
+            "Тонкостенный вырез: прорезать паз стенкой заданной толщины вдоль контура",
+            false,
+        ) {
+            self.add_thin_extrude(true);
+        }
+        if tool_button_tinted(
+            ui,
+            &self.icons.sweep,
+            cut_tint,
+            "Вырез по траектории: вырезать контуром вдоль кривой/траектории другого эскиза",
+            false,
+        ) {
+            self.add_sweep(true);
+        }
+        if tool_button_tinted(
+            ui,
+            &self.icons.revolve_boss,
+            cut_tint,
+            "Вырез-вращать: вырезать вращением замкнутого контура вокруг оси",
+            false,
+        ) {
+            self.add_revolve(true);
+        }
+        ui.separator();
+        if tool_button(
+            ui,
+            &self.icons.pattern_grid,
+            "Линейный массив: размножить элемент или тело вдоль одного или двух направлений",
+            false,
+        ) {
+            self.add_linear_pattern();
+        }
+        if tool_button(
+            ui,
+            &self.icons.pattern_circle,
+            "Круговой массив: размножить элемент или тело по кругу вокруг оси",
+            false,
+        ) {
+            self.add_circular_pattern();
+        }
+        if tool_button(
+            ui,
+            &self.icons.mirror,
+            "Зеркальное отражение: отразить элемент или тело относительно плоскости",
+            false,
+        ) {
+            self.add_mirror();
         }
         if tool_button(ui, &self.icons.fillet, "Скругление выбранных рёбер", false)
         {
@@ -707,9 +832,9 @@ impl App {
         }
     }
 
-    /// Диалог выбора режима импорта файла SolidWorks (единый 3D-объект или дерево создания).
-    pub(super) fn sld_import_window(&mut self, ctx: &egui::Context) {
-        let Some(prompt) = self.sld_import_prompt.as_ref() else {
+    /// Диалог выбора режима импорта файла `.ms3d` / `.sldprt` (единый объект или дерево создания).
+    pub(super) fn import_choice_window(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.import_prompt.as_ref() else {
             return;
         };
         let path = prompt.path.clone();
@@ -717,28 +842,44 @@ impl App {
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("деталь SolidWorks");
+            .unwrap_or("файл детали");
+        let is_sw = super::is_solidworks_file(&path);
         let mut choice: Option<bool> = None;
         let mut cancel = false;
-        egui::Window::new("Импорт из SolidWorks")
+        let title = if is_sw {
+            "Импорт из SolidWorks"
+        } else {
+            "Импорт детали MySolid3D"
+        };
+        egui::Window::new(title)
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.set_max_width(420.0);
+                ui.set_max_width(440.0);
                 ui.label(format!("Файл: «{file_name}»"));
                 ui.add_space(4.0);
-                ui.label(
+                let tree_desc = if into_current {
+                    "• Встроить деревом создания — все эскизы и операции добавятся в текущую деталь и соберутся в папку с именем файла."
+                } else {
+                    "• Дерево создания — эскизы, вытягивания, вырезы, скругления и фаски для редактирования."
+                };
+                ui.label(format!(
                     "Выберите способ импорта:\n\
-                     • Единый 3D-объект — точная форма граней из SolidWorks (подходит для булевых операций и экспорта).\n\
-                     • Дерево создания — эскизы, вытягивания, вырезы, скругления и фаски для редактирования.",
-                );
+                     • Одним объектом — цельное 3D-тело (можно сдвинуть, повернуть или объединить булевой операцией).\n\
+                     {tree_desc}"
+                ));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Единый 3D-объект").clicked() {
+                    if ui.button("Одним объектом").clicked() {
                         choice = Some(false);
                     }
-                    if ui.button("Дерево создания").clicked() {
+                    let tree_btn = if into_current {
+                        "Встроить деревом создания"
+                    } else {
+                        "Дерево создания"
+                    };
+                    if ui.button(tree_btn).clicked() {
                         choice = Some(true);
                     }
                     if ui.button("Отмена").clicked() {
@@ -750,10 +891,10 @@ impl App {
             cancel = true;
         }
         if let Some(as_tree) = choice {
-            self.sld_import_prompt = None;
-            self.execute_solidworks_import(&path, as_tree, into_current);
+            self.import_prompt = None;
+            self.execute_import(&path, as_tree, into_current);
         } else if cancel {
-            self.sld_import_prompt = None;
+            self.import_prompt = None;
         }
     }
 
@@ -947,13 +1088,14 @@ impl App {
                 ui.weak("Элементы");
                 let any = !self.checked.is_empty();
                 let group = ui
-                    .add_enabled(any, egui::Button::new("В группу").small())
-                    .on_hover_text("Собрать отмеченные галочками элементы в группу");
+                    .add_enabled(any, egui::Button::new("В папку").small())
+                    .on_hover_text("Собрать отмеченные галочками элементы в папку (группу)");
                 let ungroup = ui
-                    .add_enabled(any, egui::Button::new("Из группы").small())
-                    .on_hover_text("Вынуть отмеченные элементы из групп");
+                    .add_enabled(any, egui::Button::new("Из папки").small())
+                    .on_hover_text("Вынуть отмеченные элементы из папок");
                 if group.clicked() {
-                    self.part.add_group(&self.checked);
+                    let name = format!("Папка{}", self.part.groups.len() + 1);
+                    self.part.add_named_group(name, &self.checked);
                     self.checked.clear();
                 } else if ungroup.clicked() {
                     self.part.ungroup(&self.checked);
@@ -962,10 +1104,100 @@ impl App {
             });
             if self.part.features.is_empty() {
                 ui.weak("(пусто)");
+            } else {
+                ui.horizontal(|ui| {
+                    if self.rollback_after.is_some() {
+                        if ui.small_button("◀").on_hover_text("Шаг назад в дереве").clicked() {
+                            if let Some(stop_id) = self.rollback_stop_id() {
+                                let pos = self.part.features.iter().position(|f| f.id == stop_id).unwrap_or(0);
+                                self.rollback_after = if pos <= 1 {
+                                    Some(0)
+                                } else {
+                                    Some(self.part.features[pos - 2].id)
+                                };
+                                self.dirty = true;
+                            }
+                        }
+                        if ui.small_button("▶").on_hover_text("Включить следующий элемент").clicked() {
+                            if let Some(stop_id) = self.rollback_stop_id() {
+                                let pos = self.part.features.iter().position(|f| f.id == stop_id).unwrap_or(0);
+                                if pos + 1 >= self.part.features.len() {
+                                    self.rollback_after = None;
+                                } else {
+                                    self.rollback_after = Some(stop_id);
+                                }
+                                self.dirty = true;
+                            }
+                        }
+                        if ui.small_button("Показать всё").clicked() {
+                            self.rollback_after = None;
+                            self.dirty = true;
+                        }
+                    } else if ui
+                        .small_button("По шагам")
+                        .on_hover_text("Откатить дерево к первому элементу и включать по одному")
+                        .clicked()
+                    {
+                        let first_op = self
+                            .part
+                            .features
+                            .iter()
+                            .find(|f| !matches!(f.kind, FeatureKind::Sketch(_) | FeatureKind::Plane(_)))
+                            .or_else(|| self.part.features.first())
+                            .map(|f| f.id);
+                        if let Some(fid) = first_op {
+                            self.rollback_after = Some(fid);
+                            self.dirty = true;
+                        }
+                    }
+                    if self.part.features.iter().any(|f| f.suppressed)
+                        && ui.small_button("Вкл все").on_hover_text("Включить все погашенные элементы").clicked()
+                    {
+                        for f in &mut self.part.features {
+                            f.suppressed = false;
+                        }
+                        self.dirty = true;
+                    }
+                    if self.part.features.iter().any(|f| {
+                        !f.suppressed && !matches!(f.kind, FeatureKind::Sketch(_) | FeatureKind::Plane(_))
+                    }) && ui.small_button("Выкл все").on_hover_text("Погасить все операции (для пошаговой проверки галочками)").clicked()
+                    {
+                        for f in &mut self.part.features {
+                            if !matches!(f.kind, FeatureKind::Sketch(_) | FeatureKind::Plane(_)) {
+                                f.suppressed = true;
+                            }
+                        }
+                        self.dirty = true;
+                    }
+                });
             }
-            let (mut delete, mut disband, mut open_sketch, mut toggle_plane_vis, mut sketch_on_plane) =
-                (None, None, None, None, None);
-            for (target, nested) in self.part.tree_rows() {
+            let stop_id = self.rollback_stop_id();
+            let stop_pos = stop_id
+                .and_then(|sid| self.part.features.iter().position(|f| f.id == sid));
+            let folders: Vec<(u64, String)> = self
+                .part
+                .groups
+                .iter()
+                .map(|g| (g.id, g.name.clone()))
+                .collect();
+            let (
+                mut delete,
+                mut disband,
+                mut delete_group,
+                mut open_sketch,
+                mut toggle_plane_vis,
+                mut sketch_on_plane,
+                mut new_folder_for,
+                mut move_to_folder,
+                mut ungroup_one,
+                mut set_rollback,
+                mut toggle_suppressed,
+            ) = (None, None, None, None, None, None, None, None, None, None, None);
+            egui::ScrollArea::vertical()
+                .id_salt("tree_features_scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (target, nested) in self.part.tree_rows() {
                 ui.horizontal(|ui| {
                     if nested {
                         ui.add_space(14.0);
@@ -973,22 +1205,42 @@ impl App {
                     match target {
                         TreeItem::Group(id) => {
                             let Some(g) = self.part.groups.iter_mut().find(|g| g.id == id) else { return };
-                            let (sign, tip) = if g.collapsed { ("+", "Развернуть группу") } else { ("−", "Свернуть группу") };
+                            let (sign, tip) = if g.collapsed { ("▸", "Развернуть папку") } else { ("▾", "Свернуть папку") };
                             if ui.add(egui::Button::new(sign).small().min_size(Vec2::splat(18.0))).on_hover_text(tip).clicked() {
                                 g.collapsed = !g.collapsed;
                             }
-                            let name = format!("{} ({})", g.name, g.members.len());
+                            let folder_color = egui::Color32::from_rgb(235, 185, 85);
+                            let name = format!("[П] {} ({})", g.name, g.members.len());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("×").on_hover_text("Расформировать группу (элементы остаются)").clicked() {
+                                if ui.small_button("×").on_hover_text("Расформировать папку (элементы остаются)").clicked() {
                                     disband = Some(id);
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     let editing_name = self.rename.as_ref().is_some_and(|r| r.target == target);
                                     let shown = if editing_name { g.name.as_str() } else { name.as_str() };
-                                    let hint = Some("Правая кнопка — переименовать".to_string());
-                                    let (_, _, renamed, _) =
-                                        name_cell(ui, &mut self.rename, target, shown, None, false, hint, true);
-                                    // Правка только что открылась — править нужно само имя, без счётчика.
+                                    let hint = Some("Правая кнопка — действия с папкой".to_string());
+                                    let (_, _, renamed, resp) =
+                                        name_cell(ui, &mut self.rename, target, shown, Some(folder_color), false, hint, true);
+                                    if let Some(resp) = resp {
+                                        resp.context_menu(|ui| {
+                                            if ui.button("Переименовать").clicked() {
+                                                self.rename = Some(super::Rename {
+                                                    target,
+                                                    text: g.name.clone(),
+                                                    focus: true,
+                                                });
+                                                ui.close();
+                                            }
+                                            if ui.button("Расформировать папку (оставить элементы)").clicked() {
+                                                disband = Some(id);
+                                                ui.close();
+                                            }
+                                            if ui.button("Удалить папку вместе с элементами").clicked() {
+                                                delete_group = Some(id);
+                                                ui.close();
+                                            }
+                                        });
+                                    }
                                     if let Some(r) = self.rename.as_mut().filter(|r| r.target == target && !editing_name) {
                                         r.text = g.name.clone();
                                     }
@@ -999,6 +1251,14 @@ impl App {
                             });
                         }
                         TreeItem::Feature(id) => {
+                            let rolled_off = stop_pos.is_some_and(|sp| {
+                                self.part
+                                    .features
+                                    .iter()
+                                    .position(|f| f.id == id)
+                                    .is_some_and(|p| p >= sp)
+                            });
+                            let in_group = self.part.groups.iter().find(|g| g.members.contains(&id)).map(|g| g.id);
                             let Some(f) = self.part.feature_mut(id) else { return };
                             let mut on = self.checked.contains(&id);
                             if ui.checkbox(&mut on, "").changed() {
@@ -1011,21 +1271,26 @@ impl App {
                                 FeatureKind::Plane(dp) => Some(dp.visible),
                                 _ => None,
                             };
-                            let color = match (&f.error, &f.kind) {
-                                (Some(_), _) => Some(ERROR_COLOR),
-                                (None, FeatureKind::Plane(dp)) if dp.visible => Some(egui::Color32::from_rgb(130, 220, 210)),
-                                (None, FeatureKind::Plane(_)) => Some(egui::Color32::from_gray(135)),
-                                (None, FeatureKind::Sketch(_)) => Some(SKETCH_COLOR),
-                                _ => None,
-                            };
+                            let suppressed = f.suppressed;
                             let is_sketch = matches!(f.kind, FeatureKind::Sketch(_));
                             let is_plane = plane_visible.is_some();
-                            let hint = if is_sketch {
-                                "Двойной щелчок — открыть эскиз · правая кнопка — переименовать"
-                            } else if is_plane {
-                                "Двойной щелчок — создать и открыть эскиз · правая кнопка — меню (показать/скрыть, эскиз, переименовать)"
+                            let color = if rolled_off || suppressed {
+                                Some(egui::Color32::from_gray(95))
                             } else {
-                                "Правая кнопка — переименовать"
+                                match (&f.error, &f.kind) {
+                                    (Some(_), _) => Some(ERROR_COLOR),
+                                    (None, FeatureKind::Plane(dp)) if dp.visible => Some(egui::Color32::from_rgb(130, 220, 210)),
+                                    (None, FeatureKind::Plane(_)) => Some(egui::Color32::from_gray(135)),
+                                    (None, FeatureKind::Sketch(_)) => Some(SKETCH_COLOR),
+                                    _ => None,
+                                }
+                            };
+                            let hint = if is_sketch {
+                                "Двойной щелчок — открыть эскиз · правая кнопка — папка / переименовать"
+                            } else if is_plane {
+                                "Двойной щелчок — создать и открыть эскиз · правая кнопка — меню"
+                            } else {
+                                "Правая кнопка — папка / переименовать"
                             };
                             let hover = Some(match &f.error {
                                 Some(e) => format!("Ошибка: {e}\n{hint}"),
@@ -1040,6 +1305,20 @@ impl App {
                                     if eye_button(ui, vis) {
                                         toggle_plane_vis = Some(id);
                                     }
+                                } else if !is_sketch {
+                                    let mut active = !suppressed && !rolled_off;
+                                    let tip = if rolled_off {
+                                        "За границей отката — нажмите ▶ или «Показать всё»"
+                                    } else {
+                                        "Включить или погасить элемент в 3D-построении"
+                                    };
+                                    if ui
+                                        .add_enabled(!rolled_off, egui::Checkbox::without_text(&mut active))
+                                        .on_hover_text(tip)
+                                        .changed()
+                                    {
+                                        toggle_suppressed = Some((id, !active));
+                                    }
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     let selected = self.selection == Selection::Feature(id);
@@ -1053,17 +1332,57 @@ impl App {
                                         hover,
                                         !is_plane,
                                     );
-                                    if let (Some(vis), Some(resp)) = (plane_visible, label_resp) {
+                                    if let Some(resp) = label_resp {
                                         resp.context_menu(|ui| {
-                                            let vis_label = if vis { "Скрыть плоскость" } else { "Показать плоскость" };
-                                            if ui.button(vis_label).clicked() {
-                                                toggle_plane_vis = Some(id);
+                                            if let Some(vis) = plane_visible {
+                                                let vis_label = if vis { "Скрыть плоскость" } else { "Показать плоскость" };
+                                                if ui.button(vis_label).clicked() {
+                                                    toggle_plane_vis = Some(id);
+                                                    ui.close();
+                                                }
+                                                if ui.button("Создать эскиз на плоскости").clicked() {
+                                                    sketch_on_plane = Some(id);
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
+                                            if ui.button("В новую папку").clicked() {
+                                                new_folder_for = Some(id);
                                                 ui.close();
                                             }
-                                            if ui.button("Создать эскиз на плоскости").clicked() {
-                                                sketch_on_plane = Some(id);
+                                            for (gid, gname) in &folders {
+                                                if Some(*gid) != in_group
+                                                    && ui.button(format!("В папку «{gname}»")).clicked()
+                                                {
+                                                    move_to_folder = Some((id, *gid));
+                                                    ui.close();
+                                                }
+                                            }
+                                            if in_group.is_some()
+                                                && ui.button("Вынуть из папки").clicked()
+                                            {
+                                                ungroup_one = Some(id);
                                                 ui.close();
                                             }
+                                            ui.separator();
+                                            if !is_plane && !is_sketch {
+                                                let lbl = if suppressed { "Включить элемент" } else { "Погасить элемент" };
+                                                if ui.button(lbl).clicked() {
+                                                    toggle_suppressed = Some((id, !suppressed));
+                                                    ui.close();
+                                                }
+                                            }
+                                            if ui.button("Откатить дерево до сюда").clicked() {
+                                                set_rollback = Some(Some(id));
+                                                ui.close();
+                                            }
+                                            if self.rollback_after.is_some()
+                                                && ui.button("Показать всё дерево").clicked()
+                                            {
+                                                set_rollback = Some(None);
+                                                ui.close();
+                                            }
+                                            ui.separator();
                                             if ui.button("Переименовать").clicked() {
                                                 self.rename = Some(super::Rename {
                                                     target,
@@ -1095,6 +1414,27 @@ impl App {
                     }
                 });
             }
+                });
+            if let Some((fid, sup)) = toggle_suppressed {
+                if let Some(f) = self.part.feature_mut(fid) {
+                    f.suppressed = sup;
+                }
+                self.dirty = true;
+            }
+            if let Some(rb) = set_rollback {
+                self.rollback_after = rb;
+                self.dirty = true;
+            }
+            if let Some(id) = new_folder_for {
+                let name = format!("Папка{}", self.part.groups.len() + 1);
+                self.part.add_named_group(name, &[id]);
+            }
+            if let Some((fid, gid)) = move_to_folder {
+                self.part.move_to_group(fid, gid);
+            }
+            if let Some(id) = ungroup_one {
+                self.part.ungroup(&[id]);
+            }
             if let Some(id) = toggle_plane_vis {
                 if let Some(f) = self.part.feature_mut(id) {
                     if let FeatureKind::Plane(dp) = &mut f.kind {
@@ -1108,6 +1448,16 @@ impl App {
             }
             if let Some(id) = disband {
                 self.part.remove_group(id);
+            }
+            if let Some(gid) = delete_group {
+                self.part.remove_group_and_features(gid);
+                let part = &self.part;
+                self.checked.retain(|c| part.feature(*c).is_some());
+                self.rename = None;
+                if matches!(self.selection, Selection::Feature(s) if part.feature(s).is_none()) {
+                    self.selection = Selection::None;
+                }
+                self.dirty = true;
             }
             if let Some(id) = open_sketch.filter(|id| delete != Some(*id)) {
                 self.rename = None;
@@ -1229,6 +1579,7 @@ impl App {
         )> = match self.part.feature(id).map(|f| &f.kind) {
             Some(
                 FeatureKind::Boss { sketch, .. }
+                | FeatureKind::ThinBoss { sketch, .. }
                 | FeatureKind::Revolve { sketch, .. }
                 | FeatureKind::Helix { sketch, .. }
                 | FeatureKind::Sweep { sketch, .. }
@@ -1311,6 +1662,31 @@ impl App {
             _ => vec![],
         };
         let body_choices = self.part.available_bodies(Some(id));
+        let mut source_choices: Vec<(Option<u64>, String)> =
+            vec![(None, "Всё основное тело".to_string())];
+        for f in self.part.features.iter().take_while(|f| f.id != id) {
+            if matches!(
+                f.kind,
+                FeatureKind::Boss { .. }
+                    | FeatureKind::ThinBoss { .. }
+                    | FeatureKind::Cut { .. }
+                    | FeatureKind::Revolve { .. }
+                    | FeatureKind::Helix { .. }
+                    | FeatureKind::Sweep { .. }
+                    | FeatureKind::Boolean { .. }
+                    | FeatureKind::ImportBody { .. }
+                    | FeatureKind::ImportSolidWorks { .. }
+            ) {
+                source_choices.push((Some(f.id), f.name.clone()));
+            }
+        }
+        let mut plane_choices: Vec<(Option<u64>, String)> =
+            vec![(None, "Заданная плоскость".to_string())];
+        for f in self.part.features.iter().take_while(|f| f.id != id) {
+            if matches!(f.kind, FeatureKind::Plane(_)) {
+                plane_choices.push((Some(f.id), f.name.clone()));
+            }
+        }
         let sketch_choices: Vec<(u64, String)> = self
             .part
             .features
@@ -1350,27 +1726,12 @@ impl App {
             .and_then(|rest| rest.split(" мм").next())
             .and_then(|s| s.replace(',', ".").parse::<f64>().ok());
         ui.separator();
-
-        let depth_row = |ui: &mut egui::Ui, label: &str, depth: &mut f64, enabled: bool| {
-            ui.horizontal(|ui| {
-                ui.label(label);
-                ui.add_enabled(
-                    enabled,
-                    drag_value(depth)
-                        .speed(0.25)
-                        .range(MIN_SIZE..=1.0e4)
-                        .max_decimals(1)
-                        .suffix(" мм"),
-                )
-                .changed()
-            })
-            .inner
-        };
         match &mut feature.kind {
             FeatureKind::Plane(dp) => {
                 let how = match &dp.def {
                     crate::model::PlaneDef::ThreePoints(_) => "Задана по 3 точкам",
                     crate::model::PlaneDef::PointAndLine { .. } => "Задана по точке и линии",
+                    crate::model::PlaneDef::Direct(_) => "Задана по матрице плоскости",
                 };
                 ui.label(how);
                 ui.checkbox(&mut dp.visible, "Показывать в 3D-виде");
@@ -1446,55 +1807,62 @@ impl App {
                 changed |=
                     extrude_start_ui(ui, id, start, sketch_plane_for_op, &mut pick_extrude_vertex);
                 ui.separator();
-                changed |= depth_row(
+                changed |= boss_controls_ui(
                     ui,
-                    if *both {
-                        "Глубина 1"
-                    } else {
-                        "Глубина"
-                    },
                     depth,
-                    true,
+                    flip,
+                    both,
+                    depth2,
+                    separate,
+                    None,
+                    &regions,
+                    &mut region_toggle,
+                    &mut region_reset,
+                    &mut region_set_all,
+                    &mut region_hover,
                 );
-                changed |= ui.checkbox(flip, "Обратное направление").changed();
-                if ui.checkbox(both, "В обе стороны").changed() {
-                    if *both && *depth2 < MIN_SIZE {
-                        *depth2 = *depth;
+            }
+            FeatureKind::ThinBoss {
+                depth,
+                wall,
+                flip,
+                both,
+                depth2,
+                cut,
+                separate,
+                start,
+                ..
+            } => {
+                changed |=
+                    extrude_start_ui(ui, id, start, sketch_plane_for_op, &mut pick_extrude_vertex);
+                ui.separator();
+                if ui.checkbox(cut, "Вырез из основного тела").changed() {
+                    if *cut {
+                        *separate = false;
                     }
                     changed = true;
                 }
-                if *both {
-                    changed |= depth_row(ui, "В другую сторону", depth2, true);
-                    if (*depth2 - *depth).abs() > 0.05 && ui.small_button("= Симметрично").clicked()
-                    {
-                        *depth2 = *depth;
-                        changed = true;
-                    }
-                }
-                changed |= ui
-                    .checkbox(separate, "Как отдельное тело")
-                    .on_hover_text("Не приклеивать к основному телу сразу — позволит выполнить булевы операции (сложение, вычитание, пересечение)")
-                    .changed();
-                if let Some((_, _, rows)) = &regions {
-                    regions_ui(
-                        ui,
-                        rows,
-                        &mut region_toggle,
-                        &mut region_reset,
-                        &mut region_set_all,
-                        &mut region_hover,
-                        false,
-                    );
-                    if rows.len() >= 2 {
-                        ui.weak("Также можно щёлкать прямо по областям на чертеже в 3D-виде.");
-                    }
-                }
+                changed |= boss_controls_ui(
+                    ui,
+                    depth,
+                    flip,
+                    both,
+                    depth2,
+                    separate,
+                    Some(wall),
+                    &regions,
+                    &mut region_toggle,
+                    &mut region_reset,
+                    &mut region_set_all,
+                    &mut region_hover,
+                );
             }
             FeatureKind::Revolve {
                 sketch,
                 angle,
                 axis,
                 flip,
+                cut,
                 separate,
             } => {
                 let sk_label = sketch_choices
@@ -1542,10 +1910,18 @@ impl App {
                         }
                     });
                 changed |= ui.checkbox(flip, "Обратное направление").changed();
-                changed |= ui
-                    .checkbox(separate, "Как отдельное тело")
-                    .on_hover_text("Не приклеивать к основному телу сразу — позволит выполнить булевы операции")
-                    .changed();
+                if ui.checkbox(cut, "Вырез из основного тела").changed() {
+                    if *cut {
+                        *separate = false;
+                    }
+                    changed = true;
+                }
+                if !*cut {
+                    changed |= ui
+                        .checkbox(separate, "Как отдельное тело")
+                        .on_hover_text("Не приклеивать к основному телу сразу — позволит выполнить булевы операции")
+                        .changed();
+                }
                 ui.weak("Ось вращения можно задать в этом или другом эскизе; области контура выбираются здесь или кликом в 3D-виде.");
                 if let Some((_, _, rows)) = &regions {
                     regions_ui(
@@ -1940,10 +2316,167 @@ impl App {
                 ui.add_space(4.0);
                 changed |= edit_transform_controls(ui, offset, rotate_deg);
             }
+            FeatureKind::LinearPattern {
+                source,
+                dir1,
+                count1,
+                spacing1,
+                dir2,
+                count2,
+                spacing2,
+            } => {
+                let src_lbl = source_choices
+                    .iter()
+                    .find(|(sid, _)| sid == source)
+                    .map(|(_, s)| s.as_str())
+                    .unwrap_or("Всё основное тело");
+                egui::ComboBox::from_label("Элемент / тело")
+                    .selected_text(src_lbl)
+                    .show_ui(ui, |ui| {
+                        for (sid, name) in &source_choices {
+                            if ui.selectable_value(source, *sid, name).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.separator();
+                changed |= dir_preset_row(ui, "Напр. 1", dir1);
+                changed |= dvec3_edit_row(ui, "Вектор 1", dir1, "");
+                ui.horizontal(|ui| {
+                    ui.label("Кол-во 1");
+                    let mut c = *count1 as i32;
+                    if ui.add(egui::DragValue::new(&mut c).range(1..=100)).changed() {
+                        *count1 = c.max(1) as u32;
+                        changed = true;
+                    }
+                    ui.label("Шаг 1");
+                    changed |= ui
+                        .add(drag_value(spacing1).speed(0.5).range(0.0..=1e4).suffix(" мм"))
+                        .changed();
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Кол-во 2");
+                    let mut c = *count2 as i32;
+                    if ui.add(egui::DragValue::new(&mut c).range(1..=100)).changed() {
+                        *count2 = c.max(1) as u32;
+                        changed = true;
+                    }
+                    ui.label("Шаг 2");
+                    changed |= ui
+                        .add_enabled(
+                            *count2 > 1,
+                            drag_value(spacing2).speed(0.5).range(0.0..=1e4).suffix(" мм"),
+                        )
+                        .changed();
+                });
+                if *count2 > 1 {
+                    changed |= dir_preset_row(ui, "Напр. 2", dir2);
+                    changed |= dvec3_edit_row(ui, "Вектор 2", dir2, "");
+                }
+            }
+            FeatureKind::CircularPattern {
+                source,
+                axis_origin,
+                axis_dir,
+                count,
+                angle,
+                equal_spacing,
+            } => {
+                let src_lbl = source_choices
+                    .iter()
+                    .find(|(sid, _)| sid == source)
+                    .map(|(_, s)| s.as_str())
+                    .unwrap_or("Всё основное тело");
+                egui::ComboBox::from_label("Элемент / тело")
+                    .selected_text(src_lbl)
+                    .show_ui(ui, |ui| {
+                        for (sid, name) in &source_choices {
+                            if ui.selectable_value(source, *sid, name).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                ui.separator();
+                changed |= dir_preset_row(ui, "Ось", axis_dir);
+                changed |= dvec3_edit_row(ui, "Направление", axis_dir, "");
+                changed |= dvec3_edit_row(ui, "Точка оси", axis_origin, " мм");
+                ui.horizontal(|ui| {
+                    ui.label("Количество");
+                    let mut c = *count as i32;
+                    if ui.add(egui::DragValue::new(&mut c).range(1..=120)).changed() {
+                        *count = c.max(1) as u32;
+                        changed = true;
+                    }
+                    ui.label("Угол");
+                    changed |= ui
+                        .add(drag_value(angle).speed(1.0).range(1.0..=360.0).suffix("°"))
+                        .changed();
+                });
+                changed |= ui.checkbox(equal_spacing, "Равный шаг").changed();
+            }
+            FeatureKind::Mirror {
+                source,
+                plane_id,
+                plane_origin,
+                plane_normal,
+                merge,
+            } => {
+                let src_lbl = source_choices
+                    .iter()
+                    .find(|(sid, _)| sid == source)
+                    .map(|(_, s)| s.as_str())
+                    .unwrap_or("Всё основное тело");
+                egui::ComboBox::from_label("Элемент / тело")
+                    .selected_text(src_lbl)
+                    .show_ui(ui, |ui| {
+                        for (sid, name) in &source_choices {
+                            if ui.selectable_value(source, *sid, name).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                let pl_lbl = plane_choices
+                    .iter()
+                    .find(|(pid, _)| pid == plane_id)
+                    .map(|(_, s)| s.as_str())
+                    .unwrap_or("Заданная плоскость");
+                egui::ComboBox::from_label("Плоскость")
+                    .selected_text(pl_lbl)
+                    .show_ui(ui, |ui| {
+                        for (pid, name) in &plane_choices {
+                            if ui.selectable_value(plane_id, *pid, name).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                if plane_id.is_none() {
+                    ui.horizontal(|ui| {
+                        ui.label("Базовая");
+                        for (lbl, n) in [
+                            ("YZ (X=0)", DVec3::X),
+                            ("XZ (Y=0)", DVec3::Y),
+                            ("XY (Z=0)", DVec3::Z),
+                        ] {
+                            let active = plane_normal.length() > 1e-6
+                                && plane_normal.normalize().dot(n).abs() > 0.999;
+                            if ui.selectable_label(active, lbl).clicked() {
+                                *plane_normal = n;
+                                changed = true;
+                            }
+                        }
+                    });
+                    changed |= dvec3_edit_row(ui, "Точка", plane_origin, " мм");
+                    changed |= dvec3_edit_row(ui, "Нормаль", plane_normal, "");
+                }
+                changed |= ui.checkbox(merge, "Объединить твёрдые тела").changed();
+            }
         }
         if changed {
             match &feature.kind {
-                FeatureKind::Boss { depth, .. } | FeatureKind::Cut { depth, .. } => {
+                FeatureKind::Boss { depth, .. }
+                | FeatureKind::ThinBoss { depth, .. }
+                | FeatureKind::Cut { depth, .. } => {
                     self.last_depth = *depth
                 }
                 FeatureKind::Fillet { radius, .. } => self.last_fillet = *radius,
@@ -1955,7 +2488,10 @@ impl App {
                 | FeatureKind::Plane(_)
                 | FeatureKind::Boolean { .. }
                 | FeatureKind::ImportBody { .. }
-                | FeatureKind::ImportSolidWorks { .. } => {}
+                | FeatureKind::ImportSolidWorks { .. }
+                | FeatureKind::LinearPattern { .. }
+                | FeatureKind::CircularPattern { .. }
+                | FeatureKind::Mirror { .. } => {}
             }
         }
         if editing.is_none() {
@@ -2098,6 +2634,86 @@ fn edit_transform_controls(ui: &mut egui::Ui, offset: &mut [f64; 3], rotate_deg:
         *offset = [0.0; 3];
         *rotate_deg = [0.0; 3];
         changed = true;
+    }
+    changed
+}
+
+fn depth_row(ui: &mut egui::Ui, label: &str, depth: &mut f64, enabled: bool) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add_enabled(
+            enabled,
+            drag_value(depth)
+                .speed(0.25)
+                .range(MIN_SIZE..=1.0e4)
+                .max_decimals(1)
+                .suffix(" мм"),
+        )
+        .changed()
+    })
+    .inner
+}
+
+#[allow(clippy::too_many_arguments)]
+fn boss_controls_ui(
+    ui: &mut egui::Ui,
+    depth: &mut f64,
+    flip: &mut bool,
+    both: &mut bool,
+    depth2: &mut f64,
+    separate: &mut bool,
+    wall: Option<&mut f64>,
+    regions: &Option<(
+        u64,
+        Vec<crate::sketch::SketchRegion>,
+        Vec<(usize, String, bool)>,
+    )>,
+    region_toggle: &mut Option<usize>,
+    region_reset: &mut bool,
+    region_set_all: &mut Option<bool>,
+    region_hover: &mut Option<usize>,
+) -> bool {
+    let mut changed = false;
+    if let Some(w) = wall {
+        changed |= depth_row(ui, "Толщина стенки", w, true);
+    }
+    changed |= depth_row(
+        ui,
+        if *both { "Глубина 1" } else { "Глубина" },
+        depth,
+        true,
+    );
+    changed |= ui.checkbox(flip, "Обратное направление").changed();
+    if ui.checkbox(both, "В обе стороны").changed() {
+        if *both && *depth2 < MIN_SIZE {
+            *depth2 = *depth;
+        }
+        changed = true;
+    }
+    if *both {
+        changed |= depth_row(ui, "В другую сторону", depth2, true);
+        if (*depth2 - *depth).abs() > 0.05 && ui.small_button("= Симметрично").clicked() {
+            *depth2 = *depth;
+            changed = true;
+        }
+    }
+    changed |= ui
+        .checkbox(separate, "Как отдельное тело")
+        .on_hover_text("Не приклеивать к основному телу сразу — позволит выполнить булевы операции (сложение, вычитание, пересечение)")
+        .changed();
+    if let Some((_, _, rows)) = regions {
+        regions_ui(
+            ui,
+            rows,
+            region_toggle,
+            region_reset,
+            region_set_all,
+            region_hover,
+            false,
+        );
+        if rows.len() >= 2 {
+            ui.weak("Также можно щёлкать прямо по областям на чертеже в 3D-виде.");
+        }
     }
     changed
 }

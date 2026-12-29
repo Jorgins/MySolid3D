@@ -777,16 +777,7 @@ impl Sketch {
         self.prisms_two_sided_from(0.0, dir_sign, d1, d2, feature)
     }
 
-    /// То же, что `prisms_two_sided`, но с началом вытягивания на плоскости, смещённой на `start_offset`
-    /// вдоль нормали эскиза (мм).
-    pub fn prisms_two_sided_from(
-        &self,
-        start_offset: f64,
-        dir_sign: f64,
-        d1: f64,
-        d2: f64,
-        feature: u64,
-    ) -> Result<Vec<Shape>, String> {
+    fn extrude_setup(&self, start_offset: f64, dir_sign: f64, d1: f64, d2: f64) -> (Plane, DVec3) {
         let start_plane = if start_offset.abs() > 1e-9 {
             self.plane.shifted(start_offset)
         } else {
@@ -798,7 +789,64 @@ impl Sketch {
             start_plane
         };
         let dir = self.plane.normal() * (d1 + d2) * dir_sign;
+        (base_plane, dir)
+    }
+
+    /// То же, что `prisms_two_sided`, но с началом вытягивания на плоскости, смещённой на `start_offset`
+    /// вдоль нормали эскиза (мм).
+    pub fn prisms_two_sided_from(
+        &self,
+        start_offset: f64,
+        dir_sign: f64,
+        d1: f64,
+        d2: f64,
+        feature: u64,
+    ) -> Result<Vec<Shape>, String> {
+        let (base_plane, dir) = self.extrude_setup(start_offset, dir_sign, d1, d2);
         self.prisms_on_plane(&base_plane, dir, feature)
+    }
+
+    /// Тонкостенное вытягивание эскиза (замкнутых или разомкнутых контуров) с толщиной стенки `wall` (мм).
+    pub fn thin_prisms_two_sided_from(
+        &self,
+        start_offset: f64,
+        dir_sign: f64,
+        d1: f64,
+        d2: f64,
+        wall: f64,
+        feature: u64,
+    ) -> Result<Vec<Shape>, String> {
+        let (base_plane, dir) = self.extrude_setup(start_offset, dir_sign, d1, d2);
+        let sel = self.regions_of(feature);
+        let dir_unit = dir.normalize();
+        let hole_plane = base_plane.shifted(-dir_unit.dot(base_plane.normal()));
+        let hole_dir = dir + dir_unit * 2.0;
+
+        let mut out = Vec::new();
+        for (i, shape) in self.shapes.iter().enumerate() {
+            if shape.is_construction() || sel.is_some_and(|s| !s.contains(&i)) {
+                continue;
+            }
+            if shape.is_closed() {
+                let (outer_sh, inner_sh) = match (shape.offset(wall * 0.5), shape.offset(-wall * 0.5)) {
+                    (Ok(o), Ok(in_sh)) => (o, in_sh),
+                    _ => (shape.offset(wall)?, shape.clone()),
+                };
+                let outer_face = Face::from_wire(&outer_sh.wire(&base_plane)?);
+                let inner_face = Face::from_wire(&inner_sh.wire(&hole_plane)?);
+                let outer: Shape = outer_face.extrude(dir).into();
+                let inner: Shape = inner_face.extrude(hole_dir).into();
+                out.push(outer.subtract(&inner).shape);
+            } else {
+                let ribbon = open_ribbon_shape(&shape.outline(), wall)?;
+                let face = Face::from_wire(&ribbon.wire(&base_plane)?);
+                out.push(face.extrude(dir).into());
+            }
+        }
+        if out.is_empty() {
+            return Err("в эскизе нет подходящих контуров для тонкостенного вытягивания".into());
+        }
+        Ok(out)
     }
 
     fn prisms_on_plane(
@@ -1027,4 +1075,44 @@ fn build_helix_wire(
     let t_start = deriv(0.0);
     let edge = Edge::spline_from_points(pts, None);
     (Wire::from_edges([&edge]), t_start)
+}
+
+/// Строит замкнутую полосу шириной `wall` вдоль открытой ломаной `pts`.
+fn open_ribbon_shape(pts: &[DVec2], wall: f64) -> Result<SketchShape, String> {
+    if pts.len() < 2 || wall < MIN_SIZE {
+        return Err("для тонкостенного вытягивания нужен контур из ≥ 2 точек".into());
+    }
+    let half = wall * 0.5;
+    let mut left = Vec::with_capacity(pts.len());
+    let mut right = Vec::with_capacity(pts.len());
+    for i in 0..pts.len() {
+        let tangent = if i == 0 {
+            pts[1] - pts[0]
+        } else if i + 1 == pts.len() {
+            pts[i] - pts[i - 1]
+        } else {
+            let a = (pts[i] - pts[i - 1]).normalize_or_zero();
+            let b = (pts[i + 1] - pts[i]).normalize_or_zero();
+            let sum = a + b;
+            if sum.length_squared() > 1e-10 { sum } else { b }
+        };
+        let t = tangent.normalize_or_zero();
+        if t.length_squared() < 1e-12 {
+            continue;
+        }
+        let n = DVec2::new(-t.y, t.x) * half;
+        left.push(pts[i] + n);
+        right.push(pts[i] - n);
+    }
+    if left.len() < 2 {
+        return Err("вырожденный контур для тонкостенного вытягивания".into());
+    }
+    let mut loop_pts: Vec<PathPoint> = left.into_iter().map(PathPoint::new).collect();
+    for p in right.into_iter().rev() {
+        loop_pts.push(PathPoint::new(p));
+    }
+    Ok(SketchShape::Path {
+        points: loop_pts,
+        closed: true,
+    })
 }

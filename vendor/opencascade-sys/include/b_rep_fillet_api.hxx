@@ -37,6 +37,28 @@ template <typename Maker> inline std::unique_ptr<TopoDS_Shape> build_shape_check
   }
 }
 
+inline bool BRepFilletAPI_MakeFillet_add_edge_checked(BRepFilletAPI_MakeFillet &maker,
+                                                      Standard_Real radius,
+                                                      const TopoDS_Edge &edge) {
+  try {
+    maker.Add(radius, edge);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+inline bool BRepFilletAPI_MakeChamfer_add_edge_checked(BRepFilletAPI_MakeChamfer &maker,
+                                                       Standard_Real distance,
+                                                       const TopoDS_Edge &edge) {
+  try {
+    maker.Add(distance, edge);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 inline std::unique_ptr<TopoDS_Shape> BRepFilletAPI_MakeFillet_build_checked(BRepFilletAPI_MakeFillet &maker) {
   return build_shape_checked(maker);
 }

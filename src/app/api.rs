@@ -269,14 +269,29 @@ fn feature_json(f: &crate::model::Feature) -> Value {
             "type": "boss", "sketch": sketch, "depth": depth, "flip": flip, "both": both, "depth2": depth2,
             "separate": separate, "start": extrude_start_json(*start)
         }),
+        FeatureKind::ThinBoss {
+            sketch,
+            depth,
+            wall,
+            flip,
+            both,
+            depth2,
+            cut,
+            separate,
+            start,
+        } => json!({
+            "type": if *cut { "thin_cut" } else { "thin_boss" }, "sketch": sketch, "depth": depth, "wall": wall, "flip": flip, "both": both,
+            "depth2": depth2, "cut": cut, "separate": separate, "start": extrude_start_json(*start)
+        }),
         FeatureKind::Revolve {
             sketch,
             angle,
             flip,
+            cut,
             separate,
             ..
         } => {
-            json!({"type": "revolve", "sketch": sketch, "angle": angle, "flip": flip, "separate": separate})
+            json!({"type": if *cut { "revolve_cut" } else { "revolve" }, "sketch": sketch, "angle": angle, "flip": flip, "cut": cut, "separate": separate})
         }
         FeatureKind::Helix {
             sketch,
@@ -350,9 +365,58 @@ fn feature_json(f: &crate::model::Feature) -> Value {
             "offset": offset,
             "rotate_deg": rotate_deg
         }),
+        FeatureKind::LinearPattern {
+            source,
+            dir1,
+            count1,
+            spacing1,
+            dir2,
+            count2,
+            spacing2,
+        } => json!({
+            "type": "linear_pattern",
+            "source": source,
+            "dir1": [dir1.x, dir1.y, dir1.z],
+            "count1": count1,
+            "spacing1": spacing1,
+            "dir2": [dir2.x, dir2.y, dir2.z],
+            "count2": count2,
+            "spacing2": spacing2
+        }),
+        FeatureKind::CircularPattern {
+            source,
+            axis_origin,
+            axis_dir,
+            count,
+            angle,
+            equal_spacing,
+        } => json!({
+            "type": "circular_pattern",
+            "source": source,
+            "axis_origin": [axis_origin.x, axis_origin.y, axis_origin.z],
+            "axis_dir": [axis_dir.x, axis_dir.y, axis_dir.z],
+            "count": count,
+            "angle": angle,
+            "equal_spacing": equal_spacing
+        }),
+        FeatureKind::Mirror {
+            source,
+            plane_id,
+            plane_origin,
+            plane_normal,
+            merge,
+        } => json!({
+            "type": "mirror",
+            "source": source,
+            "plane_id": plane_id,
+            "plane_origin": [plane_origin.x, plane_origin.y, plane_origin.z],
+            "plane_normal": [plane_normal.x, plane_normal.y, plane_normal.z],
+            "merge": merge
+        }),
     };
     out["id"] = json!(f.id);
     out["name"] = json!(f.name);
+    out["suppressed"] = json!(f.suppressed);
     out["error"] = json!(f.error);
     out
 }
@@ -374,6 +438,8 @@ impl App {
         if !on {
             self.api = None;
             self.api_rx = None;
+            self.api_enabled_pref = false;
+            crate::app::save_prefs(false, self.mcp_enabled_pref);
             self.status = "API выключен".into();
             return;
         }
@@ -382,6 +448,8 @@ impl App {
         }
         match crate::server::start(self.api_port, ctx.clone()) {
             Ok((server, rx)) => {
+                self.api_enabled_pref = true;
+                crate::app::save_prefs(true, self.mcp_enabled_pref);
                 self.status = format!(
                     "API включён: http://127.0.0.1:{}/ (инструкция по этому адресу)",
                     server.port
@@ -391,6 +459,72 @@ impl App {
             }
             Err(e) => self.status = format!("API не запущен: {e}"),
         }
+    }
+
+    /// Включить/выключить MCP сервер (Python процесс для Claude Desktop/Code).
+    pub(super) fn mcp_set_enabled(&mut self, _ctx: &egui::Context, on: bool) {
+        if !on {
+            // Остановить MCP процесс
+            if let Some(mut child) = self.mcp_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.mcp_enabled_pref = false;
+            crate::app::save_prefs(self.api_enabled_pref, false);
+            self.status = "MCP выключен".into();
+            return;
+        }
+        if self.mcp_child.is_some() {
+            return;  // Уже запущен
+        }
+        // Попытаться запустить MCP сервер
+        match self.start_mcp_server() {
+            Ok(child) => {
+                self.mcp_enabled_pref = true;
+                crate::app::save_prefs(self.api_enabled_pref, true);
+                self.status = "MCP включён: Claude Desktop / Claude Code готов к использованию".into();
+                self.mcp_child = Some(child);
+            }
+            Err(e) => self.status = format!("MCP не запущен: {e}"),
+        }
+    }
+
+    /// Запустить MCP сервер как subprocess.
+    fn start_mcp_server(&self) -> Result<std::process::Child, String> {
+        use std::process::{Command, Stdio};
+
+        // Найти path/to/tools/mcp_server.py
+        let exe_path = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|pr| pr.to_path_buf()))
+            .ok_or("не удалось определить директорию программы")?;
+
+        let mcp_script = exe_path.join("../tools/mcp_server.py");
+        if !mcp_script.exists() {
+            // Альтернативный путь: рядом с exe
+            let mcp_alt = exe_path.join("tools/mcp_server.py");
+            if !mcp_alt.exists() {
+                return Err("tools/mcp_server.py не найден".into());
+            }
+        }
+
+        let script_path = if mcp_script.exists() {
+            mcp_script
+        } else {
+            exe_path.join("tools/mcp_server.py")
+        };
+
+        // Запустить: python tools/mcp_server.py
+        let child = Command::new("python")
+            .arg(script_path)
+            .env("MYSOLID3D_PORT", self.api_port.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Ошибка запуска MCP: {e}\n\nУбедитесь, что Python установлен и добавлен в PATH"))?;
+
+        Ok(child)
     }
 
     fn api_request(&mut self, body: &str) -> String {
@@ -549,12 +683,14 @@ impl App {
                     "state", "new", "open", "save", "export",
                     "add_sketch", "sketch_add", "sketch_remove_shape", "sketch_transform", "sketch_import_svg", "sketch_construction",
                     "boss", "cut", "fillet", "chamfer", "set_feature", "delete_feature",
+                    "import_sldprt", "rollback",
                     "faces", "edges", "color", "material", "undo", "redo", "view"
                 ]
             })),
             ApiCommand::State => Ok(json!({
                 "file": self.file.as_ref().map(|p| p.display().to_string()),
                 "features": self.part.features.iter().map(feature_json).collect::<Vec<_>>(),
+                "rollback_after": self.rollback_after,
                 "body": self.body_json(),
                 "color": self.part.color,
                 "material": self.part.material.name(),
@@ -571,6 +707,66 @@ impl App {
                 }
                 self.api_sync();
                 Ok(json!({"features": self.part.features.len(), "body": self.body_json()}))
+            }
+            ApiCommand::ImportSldprt {
+                path,
+                as_tree,
+                into_current,
+            } => {
+                self.execute_import(
+                    Path::new(&path),
+                    as_tree.unwrap_or(true),
+                    into_current.unwrap_or(false),
+                );
+                if self.status.starts_with("Не удалось") {
+                    return Err(self.status.clone());
+                }
+                self.api_sync();
+                Ok(json!({
+                    "features": self.part.features.len(),
+                    "status": self.status,
+                    "body": self.body_json()
+                }))
+            }
+            ApiCommand::Rollback { feature_id, step } => {
+                let target = match (step, feature_id) {
+                    (Some(0), _) => Some(0),
+                    (Some(n), _) => {
+                        if n >= self.part.features.len() {
+                            None
+                        } else {
+                            Some(self.part.features[n - 1].id)
+                        }
+                    }
+                    (None, Some(id)) => {
+                        if id != 0 && self.part.feature(id).is_none() {
+                            return Err(format!("элемент {id} не найден"));
+                        }
+                        Some(id)
+                    }
+                    (None, None) => None,
+                };
+                self.rollback_after = target;
+                if let Some(after) = target.filter(|&x| x != 0) {
+                    self.selection = Selection::Feature(after);
+                }
+                self.api_sync();
+                let active_count = match self.rollback_stop_id() {
+                    Some(stop_id) => self
+                        .part
+                        .features
+                        .iter()
+                        .position(|f| f.id == stop_id)
+                        .unwrap_or(0),
+                    None => self.part.features.len(),
+                };
+                Ok(json!({
+                    "rollback_after": self.rollback_after,
+                    "active_count": active_count,
+                    "total_features": self.part.features.len(),
+                    "active_feature": self.rollback_after.and_then(|id| self.part.feature(id).map(feature_json)),
+                    "body": self.body_json(),
+                }))
             }
             ApiCommand::Save { path } => {
                 match path.as_deref() {
@@ -1006,6 +1202,7 @@ impl App {
                 radius,
                 distance,
                 regions,
+                suppressed,
             } => {
                 let new_start = if start_sketch_plane == Some(true) {
                     Some(ExtrudeStart::SketchPlane)
@@ -1028,8 +1225,19 @@ impl App {
                 if let Some(name) = name {
                     feature.name = name;
                 }
+                if let Some(sup) = suppressed {
+                    feature.suppressed = sup;
+                }
                 match &mut feature.kind {
                     FeatureKind::Boss {
+                        depth: d,
+                        flip: fl,
+                        both: b,
+                        depth2: d2,
+                        start: st,
+                        ..
+                    }
+                    | FeatureKind::ThinBoss {
                         depth: d,
                         flip: fl,
                         both: b,
@@ -1082,7 +1290,10 @@ impl App {
                     | FeatureKind::ImportBody { .. }
                     | FeatureKind::ImportSolidWorks { .. }
                     | FeatureKind::Helix { .. }
-                    | FeatureKind::Sweep { .. } => {}
+                    | FeatureKind::Sweep { .. }
+                    | FeatureKind::LinearPattern { .. }
+                    | FeatureKind::CircularPattern { .. }
+                    | FeatureKind::Mirror { .. } => {}
                 }
                 self.api_sync();
                 Ok(self.api_feature_result(id))

@@ -141,7 +141,9 @@ impl App {
         };
         let (sketch, axis_3d, extrude_start) = match self.part.feature(id).map(|f| &f.kind) {
             Some(
-                FeatureKind::Boss { sketch, start, .. } | FeatureKind::Cut { sketch, start, .. },
+                FeatureKind::Boss { sketch, start, .. }
+                | FeatureKind::ThinBoss { sketch, start, .. }
+                | FeatureKind::Cut { sketch, start, .. },
             ) => (*sketch, None, Some(*start)),
             Some(FeatureKind::Revolve { sketch, axis, .. }) => {
                 let ax = self
@@ -284,6 +286,7 @@ impl App {
         };
         let Some(
             FeatureKind::Boss { sketch, .. }
+            | FeatureKind::ThinBoss { sketch, .. }
             | FeatureKind::Revolve { sketch, .. }
             | FeatureKind::Helix { sketch, .. }
             | FeatureKind::Sweep { sketch, .. }
@@ -1001,6 +1004,7 @@ impl App {
                     }
                 }
                 FeatureKind::Boss { sketch, .. }
+                | FeatureKind::ThinBoss { sketch, .. }
                 | FeatureKind::Revolve { sketch, .. }
                 | FeatureKind::Helix { sketch, .. }
                 | FeatureKind::Sweep { sketch, .. }
@@ -1015,7 +1019,10 @@ impl App {
                 | FeatureKind::Plane(_)
                 | FeatureKind::Boolean { .. }
                 | FeatureKind::ImportBody { .. }
-                | FeatureKind::ImportSolidWorks { .. } => {}
+                | FeatureKind::ImportSolidWorks { .. }
+                | FeatureKind::LinearPattern { .. }
+                | FeatureKind::CircularPattern { .. }
+                | FeatureKind::Mirror { .. } => {}
             }
         }
     }

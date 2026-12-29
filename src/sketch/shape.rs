@@ -904,11 +904,19 @@ fn path_edges(points: &[PathPoint], closed: bool, plane: &Plane) -> Result<Vec<E
             let c1 = a + a_pt.out_handle();
             let c2 = b + b_pt.in_handle();
             Edge::bezier([a, c1, c2, b].map(|q| plane.to_world(q)))
-        } else if a_pt.bulge == 0.0 {
+        } else if a_pt.bulge.abs() < 1e-6 {
             Edge::segment(plane.to_world(a), plane.to_world(b))
         } else {
             let mid = arc_mid(a, b, a_pt.bulge);
-            Edge::arc(plane.to_world(a), plane.to_world(mid), plane.to_world(b))
+            let chord = b - a;
+            if (mid - a).length() < 1e-4
+                || (mid - b).length() < 1e-4
+                || chord.perp_dot(mid - a).abs() < 1e-5 * chord.length()
+            {
+                Edge::segment(plane.to_world(a), plane.to_world(b))
+            } else {
+                Edge::arc(plane.to_world(a), plane.to_world(mid), plane.to_world(b))
+            }
         };
         edges.push(edge);
     }

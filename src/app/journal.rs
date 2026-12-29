@@ -196,6 +196,19 @@ fn summary(part: &Part, f: &Feature) -> String {
         FeatureKind::Sketch(s) => {
             format!("эскиз: фигур {}, размеров {}", s.shapes.len(), s.dims.len())
         }
+        FeatureKind::ThinBoss {
+            sketch,
+            depth,
+            wall,
+            cut,
+            ..
+        } => format!(
+            "{} из «{}», глубина {} мм, стенка {} мм",
+            if *cut { "тонкостенный вырез" } else { "тонкостенная бобышка" },
+            feature_name(part, *sketch),
+            fmt_mm(*depth),
+            fmt_mm(*wall)
+        ),
         FeatureKind::Boss {
             sketch,
             depth,
@@ -235,9 +248,11 @@ fn summary(part: &Part, f: &Feature) -> String {
             sketch,
             angle,
             flip,
+            cut,
             ..
         } => format!(
-            "бобышка вращением из «{}», угол {}°{}",
+            "{} из «{}», угол {}°{}",
+            if *cut { "вырез вращением" } else { "бобышка вращением" },
             feature_name(part, *sketch),
             fmt_mm(*angle),
             if *flip {
@@ -358,6 +373,41 @@ fn summary(part: &Part, f: &Feature) -> String {
             fmt_mm(offset[1]),
             fmt_mm(offset[2])
         ),
+        FeatureKind::LinearPattern {
+            source,
+            count1,
+            spacing1,
+            count2,
+            spacing2,
+            ..
+        } => {
+            let src = source.map_or_else(|| "основное тело".into(), |id| format!("«{}»", feature_name(part, id)));
+            if *count2 > 1 {
+                format!(
+                    "линейный массив {src}: {count1}×{} мм, {count2}×{} мм",
+                    fmt_mm(*spacing1),
+                    fmt_mm(*spacing2)
+                )
+            } else {
+                format!("линейный массив {src}: {count1}×{} мм", fmt_mm(*spacing1))
+            }
+        }
+        FeatureKind::CircularPattern {
+            source,
+            count,
+            angle,
+            ..
+        } => {
+            let src = source.map_or_else(|| "основное тело".into(), |id| format!("«{}»", feature_name(part, id)));
+            format!("круговой массив {src}: {count} шт. на {}°", fmt_mm(*angle))
+        }
+        FeatureKind::Mirror {
+            source, plane_id, ..
+        } => {
+            let src = source.map_or_else(|| "основное тело".into(), |id| format!("«{}»", feature_name(part, id)));
+            let pl = plane_id.map_or_else(|| "плоскость".into(), |id| format!("«{}»", feature_name(part, id)));
+            format!("зеркальное отражение {src} от {pl}")
+        }
     }
 }
 
@@ -471,11 +521,32 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
             }
         }
         (
+            FeatureKind::ThinBoss {
+                depth: d1,
+                wall: w1,
+                flip: f1,
+                ..
+            },
+            FeatureKind::ThinBoss {
+                depth: d2,
+                wall: w2,
+                flip: f2,
+                ..
+            },
+        ) => {
+            was(*d1, *d2, "глубина", &mut out);
+            was(*w1, *w2, "толщина стенки", &mut out);
+            if f1 != f2 {
+                out.push(if *f2 { "направление: обратное" } else { "направление: прямое" }.into());
+            }
+        }
+        (
             FeatureKind::Revolve {
                 angle: a1,
                 axis: x1,
                 flip: f1,
                 sketch: s1,
+                cut: c1,
                 separate: p1,
             },
             FeatureKind::Revolve {
@@ -483,9 +554,13 @@ fn feature_changes(before: &Feature, after: &Feature) -> Vec<String> {
                 axis: x2,
                 flip: f2,
                 sketch: s2,
+                cut: c2,
                 separate: p2,
             },
         ) => {
+            if c1 != c2 {
+                out.push(if *c2 { "режим: вырез" } else { "режим: бобышка" }.into());
+            }
             if a1 != a2 {
                 out.push(format!("угол {} → {}°", fmt_mm(*a1), fmt_mm(*a2)));
             }
