@@ -492,7 +492,9 @@ impl App {
     /// Запустить MCP сервер как subprocess.
     fn start_mcp_server(&self) -> Result<std::process::Child, String> {
         use std::process::{Command, Stdio};
-        use std::path::Path;
+
+        #[cfg(target_os = "windows")]
+        use std::os::windows::process::CommandExt;
 
         // Поиск tools/mcp_server.py в разных местах
         let candidates = vec![
@@ -554,26 +556,30 @@ impl App {
         eprintln!("[MCP] MYSOLID3D_PORT={}", self.api_port);
 
         // Запустить: python tools/mcp_server.py
-        let child = Command::new("python")
-            .arg(&script_path)
+        let mut cmd = Command::new("python");
+        cmd.arg(&script_path)
             .env("MYSOLID3D_PORT", self.api_port.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .stdin(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                format!(
-                    "Ошибка запуска MCP: {}\n\n\
-                    Скрипт: {:?}\n\
-                    \n\
-                    Решение:\n\
-                    1. Убедитесь что Python 3.7+ установлен\n\
-                    2. python должен быть в PATH\n\
-                    3. tools/mcp_server.py должен быть рядом с программой\n\
-                    4. API должен быть включён",
-                    e, script_path
-                )
-            })?;
+            .stdin(Stdio::piped());
+
+        // На Windows скрыть окно консоли Python
+        #[cfg(target_os = "windows")]
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+        let child = cmd.spawn().map_err(|e| {
+            format!(
+                "Ошибка запуска MCP: {}\n\n\
+                Скрипт: {:?}\n\
+                \n\
+                Решение:\n\
+                1. Убедитесь что Python 3.7+ установлен\n\
+                2. python должен быть в PATH\n\
+                3. tools/mcp_server.py должен быть рядом с программой\n\
+                4. API должен быть включён",
+                e, script_path
+            )
+        })?;
 
         eprintln!("[MCP] Успешно запущен PID={:?}", child.id());
         Ok(child)
