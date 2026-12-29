@@ -98,6 +98,21 @@ pub enum ApiCommand {
         regions: Option<Vec<usize>>,
         name: Option<String>,
     },
+    Revolve {
+        sketch: u64,
+        /// Ось вращения: "sketch_x", "sketch_y", "global_z", или "segment" (тогда нужен axis_shape/axis_segment)
+        axis: Option<String>,
+        /// Индекс фигуры в эскизе для оси (если axis="segment")
+        axis_shape: Option<usize>,
+        /// Индекс сегмента в фигуре для оси (если axis="segment")
+        axis_segment: Option<usize>,
+        /// Угол вращения в градусах (по умолчанию 360)
+        angle: Option<f64>,
+        flip: Option<bool>,
+        cut: Option<bool>,
+        separate: Option<bool>,
+        name: Option<String>,
+    },
     Boolean {
         op: String,
         target: Option<u64>,

@@ -740,7 +740,7 @@ impl App {
                 "commands": [
                     "state", "new", "open", "save", "export",
                     "add_sketch", "sketch_add", "sketch_remove_shape", "sketch_transform", "sketch_import_svg", "sketch_construction",
-                    "boss", "cut", "fillet", "chamfer", "set_feature", "delete_feature",
+                    "boss", "revolve", "cut", "fillet", "chamfer", "set_feature", "delete_feature",
                     "import_sldprt", "rollback",
                     "faces", "edges", "color", "material", "undo", "redo", "view", "screenshot"
                 ]
@@ -1101,6 +1101,47 @@ impl App {
                     }
                 }
                 self.last_depth = depth;
+                self.api_sync();
+                Ok(self.api_feature_result(id))
+            }
+            ApiCommand::Revolve {
+                sketch,
+                axis,
+                axis_shape,
+                axis_segment,
+                angle,
+                flip,
+                cut,
+                separate,
+                name,
+            } => {
+                if self.part.sketch(sketch).is_none() {
+                    return Err(format!("эскиз {sketch} не найден"));
+                }
+                let revolve_axis = match axis.as_deref().unwrap_or("sketch_y") {
+                    "sketch_x" => crate::model::RevolveAxis::SketchX,
+                    "sketch_y" => crate::model::RevolveAxis::SketchY,
+                    "global_z" => crate::model::RevolveAxis::GlobalZ,
+                    "segment" => crate::model::RevolveAxis::Segment(
+                        axis_shape.unwrap_or(0),
+                        axis_segment.unwrap_or(0),
+                    ),
+                    other => return Err(format!("ось «{other}»: sketch_x, sketch_y, global_z, segment")),
+                };
+                let id = self.part.add(
+                    "Вращение",
+                    FeatureKind::Revolve {
+                        sketch,
+                        angle: angle.unwrap_or(360.0),
+                        axis: revolve_axis,
+                        flip: flip.unwrap_or(false),
+                        cut: cut.unwrap_or(false),
+                        separate: separate.unwrap_or(false),
+                    },
+                );
+                if let Some(n) = name {
+                    if let Some(f) = self.part.feature_mut(id) { f.name = n; }
+                }
                 self.api_sync();
                 Ok(self.api_feature_result(id))
             }
