@@ -492,38 +492,90 @@ impl App {
     /// Запустить MCP сервер как subprocess.
     fn start_mcp_server(&self) -> Result<std::process::Child, String> {
         use std::process::{Command, Stdio};
+        use std::path::Path;
 
-        // Найти path/to/tools/mcp_server.py
-        let exe_path = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|pr| pr.to_path_buf()))
-            .ok_or("не удалось определить директорию программы")?;
+        // Поиск tools/mcp_server.py в разных местах
+        let candidates = vec![
+            // 1. Рядом с exe (для распакованного релиза)
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|pr| pr.join("tools/mcp_server.py")))
+                .filter(|p| p.exists()),
+            // 2. В исходной директории проекта (для разработки)
+            std::env::current_dir()
+                .ok()
+                .map(|d| d.join("tools/mcp_server.py"))
+                .filter(|p| p.exists()),
+            // 3. Одна директория выше exe (для развёртывания из target/release)
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|pr| pr.parent().map(|prpr| prpr.join("tools/mcp_server.py"))))
+                .flatten()
+                .filter(|p| p.exists()),
+        ];
 
-        let mcp_script = exe_path.join("../tools/mcp_server.py");
-        if !mcp_script.exists() {
-            // Альтернативный путь: рядом с exe
-            let mcp_alt = exe_path.join("tools/mcp_server.py");
-            if !mcp_alt.exists() {
-                return Err("tools/mcp_server.py не найден".into());
-            }
+        let script_path = candidates
+            .into_iter()
+            .find_map(|p| p)
+            .ok_or_else(|| {
+                format!(
+                    "tools/mcp_server.py не найден.\n\n\
+                    Убедитесь что:\n\
+                    1. tools/mcp_server.py находится рядом с программой\n\
+                    2. или в текущей рабочей директории\n\
+                    Путь поиска: {}\n\
+                    CWD: {}",
+                    std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|pr| pr.display().to_string()))
+                        .unwrap_or_default(),
+                    std::env::current_dir()
+                        .ok()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_default()
+                )
+            })?;
+
+        // Проверить что python доступен
+        let python_check = Command::new("python")
+            .arg("--version")
+            .output();
+
+        if python_check.is_err() {
+            return Err(
+                "Python не найден в PATH.\n\n\
+                Установите Python 3.7+ и добавьте его в переменную окружения PATH.\n\
+                После установки перезагрузите компьютер или систему."
+                    .into(),
+            );
         }
 
-        let script_path = if mcp_script.exists() {
-            mcp_script
-        } else {
-            exe_path.join("tools/mcp_server.py")
-        };
+        eprintln!("[MCP] Запуск: python {:?}", script_path);
+        eprintln!("[MCP] MYSOLID3D_PORT={}", self.api_port);
 
         // Запустить: python tools/mcp_server.py
         let child = Command::new("python")
-            .arg(script_path)
+            .arg(&script_path)
             .env("MYSOLID3D_PORT", self.api_port.to_string())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .stdin(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("Ошибка запуска MCP: {e}\n\nУбедитесь, что Python установлен и добавлен в PATH"))?;
+            .map_err(|e| {
+                format!(
+                    "Ошибка запуска MCP: {}\n\n\
+                    Скрипт: {:?}\n\
+                    \n\
+                    Решение:\n\
+                    1. Убедитесь что Python 3.7+ установлен\n\
+                    2. python должен быть в PATH\n\
+                    3. tools/mcp_server.py должен быть рядом с программой\n\
+                    4. API должен быть включён",
+                    e, script_path
+                )
+            })?;
 
+        eprintln!("[MCP] Успешно запущен PID={:?}", child.id());
         Ok(child)
     }
 
