@@ -193,6 +193,11 @@ pub enum ApiCommand {
     View {
         name: Option<String>,
     },
+    Screenshot {
+        path: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+    },
 }
 
 #[cfg(test)]
